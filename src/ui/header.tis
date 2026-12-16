@@ -42,6 +42,7 @@ function stateChanged() {
     cur_window_state = view.windowState;
     adjustBorder();
     adaptDisplay();
+    scheduleAdaptiveResolution();
     if (cur_window_state != View.WINDOW_MINIMIZED) {
         view.focus = handler; // to make focus away from restore/maximize button, so that enter key work
     }
@@ -143,7 +144,7 @@ class Header: Reactor.Component {
             {is_osx || is_xfce ? "" : <span #fullscreen>{svg_fullscreen}</span>}
             <div #screens>
                 <span #secure title={title_conn}>{icon_conn}</span>
-                <div .remote-id>{get_id()}</div>
+                <div .remote-id #resolution-status title={get_id() + (display_width && display_height ? " — " + display_width + " × " + display_height : "")}>{display_width && display_height ? display_width + "×" + display_height : get_id()}</div>
                 <div style="flow:horizontal;border-spacing: 0.5em;">{screens}</div>
                 {this.renderGlobalScreens()}
             </div>
@@ -188,8 +189,15 @@ class Header: Reactor.Component {
             is_file_copy_paste_supported = handler.has_file_clipboard() && pi.platform_additions?.has_file_clipboard;
         }
 
+        var modes = pi.resolutions || [];
         return <popup>
             <menu.context #display-options>
+                <li #current-resolution disabled>{display_width && display_height ? "Resolution: " + display_width + " × " + display_height : "Resolution unavailable"}</li>
+                <li #adaptive-resolution><span>{svg_checkmark}</span>Adaptive resolution (fit window)</li>
+                {keyboard_enabled && modes.length > 0 ? modes.map(function(mode) {
+                    return <li .resolution-mode mode-width={mode.width} mode-height={mode.height}><span>{svg_checkmark}</span>{mode.width + " × " + mode.height}</li>;
+                }) : ""}
+                <div .separator />
                 <li #adjust-window style="display:none">{translate('Adjust Window')}</li> 
                 <div #adjust-window .separator style="display:none"/>
                 <li #original type="view-style"><span>{svg_checkmark}</span>{translate('Original')}</li> 
@@ -310,6 +318,11 @@ class Header: Reactor.Component {
         me.popup(menu);
     }
 
+    event click $(#resolution-status) (_, me) {
+        if (handler.get_builtin_option("hide-toolbar-display-settings") != "Y")
+            me.popup($(menu#display-options));
+    }
+
     event click $(#keyboard) (_, me) {
         var menu = $(menu#keyboard-options);
         me.popup(menu);
@@ -407,7 +420,19 @@ class Header: Reactor.Component {
     }
 
     event click $(menu#display-options li) (_, me) {
-        if (me.id == "custom") {
+        if (me.id == "current-resolution") {
+            return;
+        } else if (me.id == "adaptive-resolution") {
+            setAdaptiveResolution(!adaptive_resolution);
+            toggleMenuState();
+        } else if (me.attributes.hasClass("resolution-mode")) {
+            if (!keyboard_enabled) return;
+            setAdaptiveResolution(false);
+            handler.save_view_style("shrink");
+            adaptDisplay();
+            handler.change_resolution(pi.current_display, me.attributes["mode-width"].toInteger(), me.attributes["mode-height"].toInteger());
+            toggleMenuState();
+        } else if (me.id == "custom") {
             handle_custom_image_quality();
         } else if (me.id == "privacy-mode") {
             togglePrivacyMode(me.id);
@@ -423,6 +448,7 @@ class Header: Reactor.Component {
             if (type == "image-quality") {
                 handler.save_image_quality(me.id);
             } else if (type == "view-style") {
+                setAdaptiveResolution(false);
                 handler.save_view_style(me.id);
                 adaptDisplay();
             } else if (type == "codec-preference") {
@@ -484,7 +510,15 @@ function toggleMenuState() {
     if (!c) c = "auto";
     values.push(c);
     for (var el in $$(menu#display-options li)) {
-        el.attributes.toggleClass("selected", values.indexOf(el.id) >= 0);
+        if (el.id == "adaptive-resolution") {
+            el.attributes.toggleClass("selected", adaptive_resolution);
+        } else if (el.attributes.hasClass("resolution-mode")) {
+            el.attributes.toggleClass("selected", el.attributes["mode-width"].toInteger() == display_width && el.attributes["mode-height"].toInteger() == display_height);
+        } else if (el.attributes["type"] == "view-style" && adaptive_resolution) {
+            el.attributes.toggleClass("selected", false);
+        } else {
+            el.attributes.toggleClass("selected", values.indexOf(el.id) >= 0);
+        }
     }
     for (var el in $$(menu#keyboard-options>li)) {
         el.attributes.toggleClass("selected", values.indexOf(el.id) >= 0);
@@ -523,8 +557,13 @@ if (!(is_file_transfer || is_port_forward)) {
 
 handler.updatePi = function(v) {
     pi = v;
+    var active = (pi.displays || [])[pi.current_display];
+    pi.mode_width = active ? active.width : 0;
+    pi.mode_height = active ? active.height : 0;
+    adaptive_last_request = "";
     recording = handler.is_recording();
     header.update();
+    scheduleAdaptiveResolution();
     if (is_port_forward) {
         view.windowState = View.WINDOW_MINIMIZED;
     }
@@ -641,9 +680,14 @@ handler.updateBlockInputState = function(input_blocked) {
     }
 }
 
-handler.switchDisplay = function(i) {
+handler.switchDisplay = function(i, resolutions, w, h) {
+    if (pi.current_display != i) adaptive_last_request = "";
     pi.current_display = i;
+    pi.resolutions = resolutions;
+    pi.mode_width = w;
+    pi.mode_height = h;
     header.update();
+    scheduleAdaptiveResolution();
 }
 
 function updateWindowToolbarPosition() {
@@ -665,6 +709,7 @@ view.on("size", function() {
     self.timer(1ms, function() {
         updateWindowToolbarPosition();
         adaptDisplay();
+        scheduleAdaptiveResolution();
     });
 });
 

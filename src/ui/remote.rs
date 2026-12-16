@@ -70,6 +70,17 @@ impl SciterHandler {
         displays_value
     }
 
+    fn make_resolutions_array(resolutions: &[Resolution]) -> Value {
+        let mut modes = Value::array(0);
+        for r in resolutions.iter().filter(|r| r.width > 0 && r.height > 0) {
+            let mut mode = Value::map();
+            mode.set_item("width", r.width);
+            mode.set_item("height", r.height);
+            modes.push(mode);
+        }
+        modes
+    }
+
     fn make_platform_additions(data: &str) -> Option<Value> {
         if let Ok(v2) = serde_json::from_str::<HashMap<String, serde_json::Value>>(data) {
             let mut value = Value::map();
@@ -308,6 +319,7 @@ impl InvokeUiSession for SciterHandler {
         pi_sciter.set_item("sas_enabled", pi.sas_enabled);
         pi_sciter.set_item("displays", Self::make_displays_array(&pi.displays));
         pi_sciter.set_item("current_display", pi.current_display);
+        pi_sciter.set_item("resolutions", Self::make_resolutions_array(&pi.resolutions.resolutions));
         pi_sciter.set_item("version", pi.version.clone());
         if let Some(v) = Self::make_platform_additions(&pi.platform_additions) {
             pi_sciter.set_item("platform_additions", v);
@@ -367,7 +379,7 @@ impl InvokeUiSession for SciterHandler {
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
-        self.call("switchDisplay", &make_args!(display.display));
+        self.call("switchDisplay", &make_args!(display.display, Self::make_resolutions_array(&display.resolutions.resolutions), display.width, display.height));
     }
 
     fn update_block_input_state(&self, on: bool) {
@@ -508,6 +520,7 @@ impl sciter::EventHandler for SciterSession {
         fn get_default_pi();
         fn get_option(String);
         fn get_local_option(String);
+        fn is_dark_theme();
         fn get_builtin_option(String);
         fn t(String);
         fn set_option(String, String);
@@ -541,6 +554,7 @@ impl sciter::EventHandler for SciterSession {
         fn read_remote_dir(String, bool);
         fn send_chat(String);
         fn switch_display(i32);
+        fn change_resolution(i32, i32, i32);
         fn remove_dir_all(i32, String, bool, bool);
         fn confirm_delete_files(i32, i32);
         fn set_no_confirm(i32);
@@ -645,6 +659,10 @@ impl SciterSession {
 
     pub fn get_local_option(&self, key: String) -> String {
         crate::ui_interface::get_local_option(key)
+    }
+
+    fn is_dark_theme(&self) -> bool {
+        hbb_common::config::Config::get_option("allow-darktheme") == "Y"
     }
 
     fn get_builtin_option(&self, key: String) -> String {

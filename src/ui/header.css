@@ -95,3 +95,39 @@ button:disabled {
   opacity: 0.3;
 }
 
+/* Dark remote-session chrome, following the client's dark theme. */
+@media platform != "OSX" {
+  html.darktheme header {
+    background: #252525;
+    color: #e8e8e8;
+  }
+  html.darktheme header caption, html.darktheme header .remote-id { color: #e8e8e8; }
+  header #resolution-status { cursor: pointer; }
+  html.darktheme header #screens { background: #303030; border-color: #606060; }
+  html.darktheme header #screen { color: #e8e8e8; border-color: #606060; }
+  html.darktheme header #screen.current, html.darktheme div#global-screens > div.current {
+    background: #585858;
+    color: white;
+  }
+  html.darktheme header span { color: #d4d4d4; }
+  html.darktheme header span svg { color: #d4d4d4; fill: #d4d4d4; }
+  html.darktheme header span:hover, html.darktheme header #screen:hover { background: #404040; }
+  html.darktheme header #secure:hover { background: transparent; }
+  html.darktheme header span:active, html.darktheme header #screen:active {
+    color: white;
+    background: #505050;
+  }
+  html.darktheme header button.window { color: #e8e8e8; }
+  html.darktheme header button.window:hover { background: #404040; }
+  html.darktheme header button.window#minimize div { border-bottom: #e8e8e8 solid 1px; }
+  html.darktheme header button.window#maximize div { border: #e8e8e8 solid 1px; }
+  html.darktheme header button.window#close div {
+    background-image: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMBAMAAACkW0HUAAAAD1BMVEUAAAD///////////////+PQt5oAAAABXRSTlMAO+hBqp3RzLsAAAAuSURBVAjXY3BkAAIRBiEDBgZGZRACMkEYxAJyQRwgV5EBSsEEoUqgGqDaoYYBALKmBEEnAGy8AAAAAElFTkSuQmCC');
+  }
+  html.darktheme header button.window#close:hover { background: #C42B1C; }
+  html.darktheme header button.window#maximize.restore div {
+    background-image: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMAQMAAABsu86kAAAABlBMVEXo6Ojo6OjLmFdfAAAAAXRSTlMAQObYZgAAAB1JREFUCNdjsP/AoCDA8P8CQ0MABipgaHBg+H8AAMfSC36WAZteAAAAAElFTkSuQmCC');
+    border: none;
+  }
+}
+

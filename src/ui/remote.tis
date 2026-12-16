@@ -21,8 +21,73 @@ var show_recording_button = handler.get_local_option("hide-recording-button") !=
 var privacy_mode_enabled = true; // server side
 var scroll_body = $(body);
 var peer_platform = "";
+self.attributes.toggleClass("darktheme", handler.is_dark_theme());
+var adaptive_resolution = handler.get_option("adaptive-resolution") == "Y";
+var adaptive_generation = 0;
+var adaptive_last_request = "";
+
+// Keep this pure: select only a mode advertised by the active remote display.
+// Prefer close dimensions, with a small penalty for modes requiring downscaling.
+function chooseAdaptiveResolution(modes, width, height) {
+    if (!modes || width <= 0 || height <= 0) return null;
+    var best = null;
+    var best_score = 999999;
+    for (var i = 0; i < modes.length; i++) {
+        var mode = modes[i];
+        if (!mode || mode.width <= 0 || mode.height <= 0) continue;
+        var rw = mode.width / width;
+        var rh = mode.height / height;
+        var score = Math.abs(rw - 1) + Math.abs(rh - 1);
+        score += 0.25 * (Math.max(0, rw - 1) + Math.max(0, rh - 1));
+        // Prefer matching aspect ratios to minimize unused viewport space.
+        score += 0.2 * Math.abs(rw - rh);
+        if (score < best_score) {
+            best = mode;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+function setAdaptiveResolution(on) {
+    adaptive_resolution = on;
+    handler.set_option("adaptive-resolution", on ? "Y" : "");
+    adaptive_generation++;
+    adaptive_last_request = "";
+    adaptDisplay();
+    if (on) scheduleAdaptiveResolution();
+}
+
+function scheduleAdaptiveResolution() {
+    if (!adaptive_resolution || is_file_transfer || is_port_forward) return;
+    var generation = ++adaptive_generation;
+    self.timer(500ms, function() {
+        if (generation != adaptive_generation || !adaptive_resolution ||
+            view.windowState == View.WINDOW_MINIMIZED || !keyboard_enabled ||
+            !pi || !pi.resolutions || pi.current_display == undefined ||
+            !display_width || !display_height) return;
+        var w = $(body).box(#width, #border);
+        var h = $(body).box(#height, #border);
+        if (view.windowState == View.WINDOW_FULL_SCREEN) {
+            var (sx, sy, sw, sh) = view.screenBox(#frame, #rectw);
+            w = sw;
+            h = sh;
+        }
+        if (w <= 0 || h <= 0) return;
+        var best = chooseAdaptiveResolution(pi.resolutions, w, h);
+        if (!best) return;  // Fit the existing image if no mode list was supplied.
+        var key = pi.current_display + ":" + best.width + "x" + best.height;
+        if (key == adaptive_last_request) return;
+        adaptive_last_request = key;
+        if (best.width == (pi.mode_width || display_width) &&
+            best.height == (pi.mode_height || display_height)) return;
+        handler.change_resolution(pi.current_display, best.width, best.height);
+    });
+}
 
 handler.setDisplay = function(x, y, w, h, cursor_embedded, scale) {
+    var first_display = !display_width || !display_height;
+    var changed = w != display_width || h != display_height;
     display_width = w;
     display_height = h;
     display_origin_x = x;
@@ -30,6 +95,8 @@ handler.setDisplay = function(x, y, w, h, cursor_embedded, scale) {
     display_cursor_embedded = cursor_embedded;
     display_remote_scale = scale;
     adaptDisplay();
+    if (changed && header) header.update();
+    if (first_display) scheduleAdaptiveResolution();
     if (recording) handler.record_screen(true, 0, w, h);
 }
 
@@ -51,7 +118,9 @@ function adaptDisplay() {
     var w = display_width;
     var h = display_height;
     if (!w || !h) return;
-    var style = handler.get_view_style();
+    // Adaptive mode always fits the whole remote desktop, even when the peer
+    // cannot change its resolution or the requested change is still in flight.
+    var style = adaptive_resolution ? "shrink" : handler.get_view_style();
     display_scale = 1.;
     cursor_scale = 1.;
     var (sx, sy, sw, sh) = view.screenBox(view.windowState == View.WINDOW_FULL_SCREEN ? #frame : #workarea, #rectw);
