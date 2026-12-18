@@ -31,6 +31,7 @@ if (incoming_only) {
 var app;
 var tmp = handler.get_connect_status();
 var connect_status = tmp[0];
+var direct_session_count = tmp[3] || 0;
 var service_stopped = handler.get_option("stop-service") == "Y";
 var disable_udp = handler.get_option("disable-udp") == "Y";
 var using_public_server = handler.using_public_server();
@@ -81,9 +82,10 @@ class ConnectStatus: Reactor.Component {
         if (service_stopped) {
             return translate("Service is not running");
         } else if (connect_status == -1) {
-            return translate('not_ready_status');
+            if (direct_session_count > 0) return String.printf("ID/relay server not ready; %d direct IP session%s connected.", direct_session_count, direct_session_count == 1 ? "" : "s");
+            return "ID/relay server not ready; direct IP connections may still work.";
         } else if (connect_status == 0) {
-            return translate('connecting_status');
+            return "Connecting to ID/relay server...";
         }
         if (!handler.using_public_server()) return translate('Ready');
         return <span>{translate("Ready")}, <span .link #setup-server>{translate("setup_server_tip")}</span></span>;
@@ -731,8 +733,7 @@ class App: Reactor.Component
                         {!outgoing_only && <PasswordArea />}
                     </div>
                     {(!is_win || handler.is_installed() || disable_installation) ? "" : <InstallMe />}
-                    {software_update_url && !disable_installation && !show_install_daemon ? <UpdateMe /> : ""}
-                    {!show_install_daemon && is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
+                    {!show_install_daemon && is_win && !disable_installation ? <ForkReleaseStatus /> : ""}
                     {is_can_screen_recording ? "": <CanScreenRecording />}
                     {is_can_screen_recording && !handler.is_process_trusted(false) ? <TrustMe /> : ""}
                     {(is_win ? show_install_daemon : !service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false)) ? <InstallDaemon /> : ""}
@@ -807,19 +808,17 @@ function download(from, to, args..) {
     view.request(rqp);
 }
 
-// current running version is higher than installed
-class UpgradeMe: Reactor.Component {
+// This fork must not install an upstream release over a development build.
+class ForkReleaseStatus: Reactor.Component {
     function render() {
-        var update_or_download = is_osx ? "download" : "update";
-        return <div .install-me>
-            <div>{translate('Status')}</div>
-            <div>{translate('Your installation is lower version.')}</div>
-            <div #install-me.link>{translate('Click to upgrade')}</div>
+        return <div .install-me .installed-version-status>
+            <div>Fork updates</div>
+            <div>Updates for this build are published separately.</div>
+            <div #fork-releases.link>Check fork releases</div>
         </div>;
     }
-
-    event click $(#install-me) {
-        handler.update_me("");
+    event click $(#fork-releases) {
+        handler.open_url("https://github.com/SomeJokerOne/rustdesk/releases");
     }
 }
 
@@ -1385,6 +1384,10 @@ function self.closing() {
 }
 
 function self.ready() {
+    setWindowButontsAndIcon();
+    $(header.main-window-header caption).text = handler.get_app_name();
+    try { view.windowIcon = self.url("rustdesk-icon.png"); } catch(e) {}
+    $(header.main-window-header div.window-icon>icon).style.set { "background-image": "url(rustdesk-icon.png)" };
     var r = handler.get_size();
     if (isReasonableSize(r) && r[2] > 0) {
         var (sx, sy, sw, sh) = view.screenBox(#workarea, #rectw);
@@ -1435,8 +1438,9 @@ function checkConnectStatus() {
             app.connect_status.update();
         }
         tmp = handler.get_connect_status();
-        if (tmp[0] != connect_status) {
+        if (tmp[0] != connect_status || (tmp[3] || 0) != direct_session_count) {
             connect_status = tmp[0];
+            direct_session_count = tmp[3] || 0;
             app.connect_status.update();
             myIdMenu.update();
         }
@@ -1686,3 +1690,5 @@ function getHttpHeaders() {
 function getDeviceInfo() {
     return JSON.parse(handler.get_login_device_info());
 }
+
+view << event statechange { adjustBorder(); }

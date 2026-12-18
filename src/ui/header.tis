@@ -37,9 +37,35 @@ function get_id() {
     return handler.get_option('alias') || handler.get_id()
 }
 
+function sessionWindowName(alias, hostname, id) {
+    var name = (alias || "").trim() || (hostname || "").trim() || (id || "").trim();
+    // mDNS hostnames use .local for discovery; the taskbar only needs the machine name.
+    if (name.length > 6 && name.substr(name.length - 6).toLowerCase() == ".local")
+        name = name.substr(0, name.length - 6);
+    return name;
+}
+
+function updateSessionWindowTitle() {
+    if (is_file_transfer || is_port_forward) return;
+    var title = sessionWindowName(handler.get_option("alias"), pi.hostname, handler.get_id());
+    if (title) view.windowCaption = title;
+    if (is_win) {
+        var label = $(header caption);
+        label.attributes.addClass("peer-name");
+        label.attributes["title"] = title;
+        label.text = title;
+    }
+}
+
 function stateChanged() {
     stdout.println('state changed from ' + cur_window_state + ' -> ' + view.windowState);
+    var was_fullscreen = cur_window_state == View.WINDOW_FULL_SCREEN;
     cur_window_state = view.windowState;
+    scheduleSnapStyleCheck();
+    scheduleSaveDesktopWindowPlacement();
+    if (was_fullscreen && cur_window_state != View.WINDOW_FULL_SCREEN) {
+        $(header).style.set { display: "block" };
+    }
     adjustBorder();
     adaptDisplay();
     scheduleAdaptiveResolution();
@@ -95,6 +121,126 @@ function editOSPassword(login=false) {
 
 var recording = false;
 
+function resolutionKey(mode) {
+    return String.printf("%dx%d", mode.width, mode.height);
+}
+
+function sortedResolutionModes(modes) {
+    var result = [];
+    var seen = [];
+    for (var i=0; i<modes.length; ++i) {
+        var m=modes[i];
+        if (!m || m.width <= 0 || m.height <= 0) continue;
+        var key=resolutionKey(m);
+        if (seen.indexOf(key) >= 0) continue;
+        seen.push(key);
+        var pos=0;
+        while (pos < result.length &&
+            (result[pos].width > m.width || (result[pos].width == m.width && result[pos].height > m.height))) ++pos;
+        result.splice(pos,0,m);
+    }
+    return result;
+}
+
+function getResolutionFavorites() {
+    var saved=handler.get_option("resolution-favorites");
+    if (!saved) return ["3440x1440","1920x1200","1920x1080","1440x600","1280x536"];
+    try {
+        var list=JSON.parse(saved);
+        if (list instanceof Array) return list;
+    } catch (_) {}
+    return [];
+}
+
+function toggleCurrentResolutionFavorite() {
+    var key=String.printf("%dx%d",display_width,display_height);
+    var favorites=getResolutionFavorites();
+    var i=favorites.indexOf(key);
+    if (i >= 0) favorites.splice(i,1);
+    else {
+        if (favorites.length >= 6) { showResolutionFavorites(); return; }
+        favorites.push(key);
+    }
+    handler.set_option("resolution-favorites",JSON.stringify(favorites));
+    if (header) header.update();
+}
+
+function chooseManualResolution(w,h) {
+    if (!keyboard_enabled) return;
+    setManualResolutionFit(true);
+    setAdaptiveResolution(false);
+    handler.save_view_style("shrink");
+    adaptDisplay();
+    handler.change_resolution(pi.current_display,w,h);
+    toggleMenuState();
+}
+
+function showResolutionChooser() {
+    var modes=sortedResolutionModes(pi.resolutions || []);
+    if (!modes.length || !keyboard_enabled) return;
+    var current=String.printf("%dx%d",display_width,display_height);
+    msgbox("custom-resolution-chooser","Select resolution",
+        <div .form>
+            <div style="margin-bottom:0.5em">Available remote resolutions</div>
+            <select #resolution-picker style="width:*" value={current}>
+                {modes.map(function(m) { return <option value={resolutionKey(m)}>{resolutionKey(m)}</option>; })}
+            </select>
+        </div>, "", function(res=null) {
+            if (!res) return;
+            var picker=$(#resolution-picker);
+            if (!picker) return;
+            var key=picker.value;
+            for (var m in modes) {
+                if (resolutionKey(m)==key) {
+                    chooseManualResolution(m.width,m.height);
+                    break;
+                }
+            }
+        }, 170, 400);
+}
+
+function showAdaptiveResolutionScale() {
+    msgbox("custom-adaptive-scale","Adaptive desktop scale",
+        <div .form>
+            <div style="margin-bottom:0.5em">Set a scale for this computer (75-200%).</div>
+            <div><input|number name="scale" min="75" max="200" step="1" value={adaptive_resolution_scale} /> %</div>
+            <div style="margin-top:0.5em">100% matches the window. Higher values give more workspace and smaller text. Fullscreen stays native.</div>
+        </div>, "", function(res=null) {
+            if (!res) return;
+            var scale=(res.scale || "").toInteger();
+            if (!validAdaptiveResolutionScale(scale) || (scale+"") != (res.scale+"")) return "Enter a whole percentage from 75 to 200.";
+            setAdaptiveResolutionScale(scale);
+            if (header) header.update();
+        }, 220, 420);
+}
+
+function showResolutionFavorites() {
+    var modes=sortedResolutionModes(pi.resolutions || []);
+    var favorites=getResolutionFavorites();
+    if (!modes.length) return;
+    msgbox("custom-resolution-favorites","Favorite resolutions",
+        <div .form>
+            <div style="margin-bottom:0.5em">Select up to six quick-access resolutions.</div>
+            <div style="height:190px;overflow-y:auto">
+                {modes.map(function(m) {
+                    var key=resolutionKey(m);
+                    var attrs=favorites.indexOf(key)>=0 ? {checked:true} : {};
+                    return <div><button|checkbox name={key} {attrs}>{key}</button></div>;
+                })}
+            </div>
+        </div>, "", function(res=null) {
+            if (!res) return;
+            var selected=[];
+            for (var m in modes) {
+                var key=resolutionKey(m);
+                if (res[key]) selected.push(key);
+            }
+            if (selected.length > 6) return "Select at most six favorites.";
+            handler.set_option("resolution-favorites",JSON.stringify(selected));
+            if (header) header.update();
+        }, 290, 420);
+}
+
 class Header: Reactor.Component {
     this var conn_note = "";
     
@@ -144,7 +290,7 @@ class Header: Reactor.Component {
             {is_osx || is_xfce ? "" : <span #fullscreen>{svg_fullscreen}</span>}
             <div #screens>
                 <span #secure title={title_conn}>{icon_conn}</span>
-                <div .remote-id #resolution-status title={get_id() + (display_width && display_height ? " — " + display_width + " × " + display_height : "")}>{display_width && display_height ? display_width + "×" + display_height : get_id()}</div>
+                <div .remote-id #resolution-status title={get_id() + " - Click for resolution options"}>{display_width && display_height ? String.printf("%dx%d", display_width, display_height) : get_id()}</div>
                 <div style="flow:horizontal;border-spacing: 0.5em;">{screens}</div>
                 {this.renderGlobalScreens()}
             </div>
@@ -155,6 +301,7 @@ class Header: Reactor.Component {
             {recording_enabled && show_recording_button ? <span #recording>{recording ? svg_recording_on : svg_recording_off}</span> : ""}
             {this.renderKeyboardPop()}
             {this.renderDisplayPop()}
+            {this.renderResolutionPop()}
             {this.renderActionPop()}
         </div>;
     }
@@ -167,6 +314,31 @@ class Header: Reactor.Component {
                 <li #legacy><span>{svg_checkmark}</span>{translate('Legacy mode')}</li>
                 { is_map_mode_supported && <li #map><span>{svg_checkmark}</span>{translate('Map mode')}</li> }
                 { is_translate_mode_supported && <li #translate><span>{svg_checkmark}</span>{translate('Translate mode')}</li> }
+            </menu>
+        </popup>;
+    }
+
+    function renderResolutionPop() {
+        var favorites=getResolutionFavorites();
+        var modes=sortedResolutionModes(pi.resolutions || []);
+        var quick=[];
+        for (var m in modes) {
+            if (favorites.indexOf(resolutionKey(m)) >= 0 && quick.length < 6) quick.push(m);
+        }
+        return <popup>
+            <menu.context #resolution-options>
+                <li disabled>{String.printf("Current: %dx%d", display_width, display_height)}</li>
+                <li #resolution-geometry disabled>{viewportGeometryText()}</li>
+                <li #quick-adaptive><span>{svg_checkmark}</span>Adaptive resolution (fit window)</li>
+                <li #adaptive-scale>Adaptive desktop scale: {adaptive_resolution_scale}%...</li>
+                {adaptive_resolution && adaptive_target_text ? <li disabled>{adaptive_target_text}</li> : ""}
+                {adaptive_resolution && adaptive_request_state ? <li disabled>{adaptive_request_state}</li> : ""}
+                {keyboard_enabled && quick.map(function(m) {
+                    return <li .resolution-mode mode-width={m.width} mode-height={m.height}><span>{svg_checkmark}</span>{resolutionKey(m)}</li>;
+                })}
+                {keyboard_enabled && modes.length > 0 ? <li #choose-resolution>All resolutions...</li> : ""}
+                {keyboard_enabled && modes.length > 0 ? <li #toggle-current-favorite>{favorites.indexOf(String.printf("%dx%d",display_width,display_height)) >= 0 ? "Remove current from favorites" : "Favorite current resolution"}</li> : ""}
+                {keyboard_enabled && modes.length > 0 ? <li #favorite-resolutions>Manage favorites...</li> : ""}
             </menu>
         </popup>;
     }
@@ -192,14 +364,18 @@ class Header: Reactor.Component {
         var modes = pi.resolutions || [];
         return <popup>
             <menu.context #display-options>
-                <li #current-resolution disabled>{display_width && display_height ? "Resolution: " + display_width + " × " + display_height : "Resolution unavailable"}</li>
+                <li #current-resolution disabled>{display_width && display_height ? String.printf("Resolution: %dx%d", display_width, display_height) : "Resolution unavailable"}</li>
+                <li #viewport-geometry disabled>{viewportGeometryText()}</li>
                 <li #adaptive-resolution><span>{svg_checkmark}</span>Adaptive resolution (fit window)</li>
-                {keyboard_enabled && modes.length > 0 ? modes.map(function(mode) {
-                    return <li .resolution-mode mode-width={mode.width} mode-height={mode.height}><span>{svg_checkmark}</span>{mode.width + " × " + mode.height}</li>;
-                }) : ""}
+                <li #adaptive-scale>Adaptive desktop scale: {adaptive_resolution_scale}%...</li>
+                {adaptive_resolution && adaptive_target_text ? <li disabled>{adaptive_target_text}</li> : ""}
+                {adaptive_resolution && adaptive_request_state ? <li disabled>{adaptive_request_state}</li> : ""}
+                {keyboard_enabled && modes.length > 0 ? <li #choose-resolution>All resolutions...</li> : ""}
+                {keyboard_enabled && modes.length > 0 ? <li #favorite-resolutions>Manage favorites...</li> : ""}
                 <div .separator />
                 <li #adjust-window style="display:none">{translate('Adjust Window')}</li> 
                 <div #adjust-window .separator style="display:none"/>
+                <li #manual-fit type="view-style"><span>{svg_checkmark}</span>Fit selected resolution</li>
                 <li #original type="view-style"><span>{svg_checkmark}</span>{translate('Original')}</li> 
                 <li #shrink type="view-style"><span>{svg_checkmark}</span>{translate('Shrink')}</li> 
                 <li #stretch type="view-style"><span>{svg_checkmark}</span>{translate('Stretch')}</li> 
@@ -315,12 +491,15 @@ class Header: Reactor.Component {
 
     event click $(#display) (_, me) {
         var menu = $(menu#display-options);
+        $(#viewport-geometry).text = viewportGeometryText();
         me.popup(menu);
     }
 
     event click $(#resolution-status) (_, me) {
-        if (handler.get_builtin_option("hide-toolbar-display-settings") != "Y")
-            me.popup($(menu#display-options));
+        if (handler.get_builtin_option("hide-toolbar-display-settings") != "Y") {
+            $(#resolution-geometry).text = viewportGeometryText();
+            me.popup($(menu#resolution-options));
+        }
     }
 
     event click $(#keyboard) (_, me) {
@@ -335,16 +514,18 @@ class Header: Reactor.Component {
 
     event click $(#screen) (_, me) {
         if (pi.current_display == me.index) return;
+        suspendAdaptiveForDisplayChange(me.index);
         handler.switch_display(me.index);
     }
     
     event keyup (evt) {
         if((pi.displays || []).length > 0 && evt.keyCode == 220)
         { 
-            if (pi.displays.length > pi.current_display) 
-                handler.switch_display(pi.current_display + 1);
-            else
-                handler.switch_display(1);
+            var next_display = (pi.current_display + 1) % pi.displays.length;
+            if (next_display != pi.current_display) {
+                suspendAdaptiveForDisplayChange(next_display);
+                handler.switch_display(next_display);
+            }
         }
     }
 
@@ -419,19 +600,25 @@ class Header: Reactor.Component {
         }
     }
 
-    event click $(menu#display-options li) (_, me) {
-        if (me.id == "current-resolution") {
+    event click $(menu#display-options li) (_, me) { this.handleDisplayMenuClick(me); }
+    event click $(menu#resolution-options li) (_, me) { this.handleDisplayMenuClick(me); }
+    function handleDisplayMenuClick(me) {
+        if (me.id == "choose-resolution") {
+            showResolutionChooser();
+        } else if (me.id == "adaptive-scale") {
+            showAdaptiveResolutionScale();
+        } else if (me.id == "toggle-current-favorite") {
+            toggleCurrentResolutionFavorite();
+        } else if (me.id == "favorite-resolutions") {
+            showResolutionFavorites();
+        } else if (me.id == "current-resolution") {
             return;
-        } else if (me.id == "adaptive-resolution") {
+        } else if ((me.id == "adaptive-resolution" || me.id == "quick-adaptive")) {
             setAdaptiveResolution(!adaptive_resolution);
             toggleMenuState();
         } else if (me.attributes.hasClass("resolution-mode")) {
             if (!keyboard_enabled) return;
-            setAdaptiveResolution(false);
-            handler.save_view_style("shrink");
-            adaptDisplay();
-            handler.change_resolution(pi.current_display, me.attributes["mode-width"].toInteger(), me.attributes["mode-height"].toInteger());
-            toggleMenuState();
+            chooseManualResolution(me.attributes["mode-width"].toInteger(), me.attributes["mode-height"].toInteger());
         } else if (me.id == "custom") {
             handle_custom_image_quality();
         } else if (me.id == "privacy-mode") {
@@ -448,8 +635,9 @@ class Header: Reactor.Component {
             if (type == "image-quality") {
                 handler.save_image_quality(me.id);
             } else if (type == "view-style") {
+                setManualResolutionFit(me.id == "manual-fit");
                 setAdaptiveResolution(false);
-                handler.save_view_style(me.id);
+                if (me.id != "manual-fit") handler.save_view_style(me.id);
                 adaptDisplay();
             } else if (type == "codec-preference") {
                 handler.set_option("codec-preference", me.id);
@@ -509,12 +697,14 @@ function toggleMenuState() {
     var c = handler.get_option("codec-preference");
     if (!c) c = "auto";
     values.push(c);
-    for (var el in $$(menu#display-options li)) {
-        if (el.id == "adaptive-resolution") {
+    for (var el in $$(menu#display-options li).concat($$(menu#resolution-options li))) {
+        if ((el.id == "adaptive-resolution" || el.id == "quick-adaptive")) {
             el.attributes.toggleClass("selected", adaptive_resolution);
         } else if (el.attributes.hasClass("resolution-mode")) {
-            el.attributes.toggleClass("selected", el.attributes["mode-width"].toInteger() == display_width && el.attributes["mode-height"].toInteger() == display_height);
-        } else if (el.attributes["type"] == "view-style" && adaptive_resolution) {
+            el.attributes.toggleClass("selected", !adaptive_resolution && el.attributes["mode-width"].toInteger() == display_width && el.attributes["mode-height"].toInteger() == display_height);
+        } else if (el.id == "manual-fit") {
+            el.attributes.toggleClass("selected", !adaptive_resolution && manual_resolution_fit);
+        } else if (el.attributes["type"] == "view-style" && (adaptive_resolution || manual_resolution_fit)) {
             el.attributes.toggleClass("selected", false);
         } else {
             el.attributes.toggleClass("selected", values.indexOf(el.id) >= 0);
@@ -555,12 +745,34 @@ if (!(is_file_transfer || is_port_forward)) {
     }
 }
 
+updateSessionWindowTitle();
+
+var adaptive_pending_display = null;
+function suspendAdaptiveForDisplayChange(target = null) {
+    adaptive_pending_display = target;
+    adaptive_peer_ready = false;
+    adaptive_last_request = "";
+    adaptive_last_geometry = null;
+    self.timer(0, applyAdaptiveResolution);
+    self.timer(0, verifyAdaptiveRequest);
+}
+
 handler.updatePi = function(v) {
+    adaptive_pending_display = null;
+    adaptive_peer_ready = true;
+    var had_modes = pi && pi.resolutions && pi.resolutions.length > 0;
+    var changed_display = !pi || pi.current_display != v.current_display;
     pi = v;
+    updateSessionWindowTitle();
     var active = (pi.displays || [])[pi.current_display];
     pi.mode_width = active ? active.width : 0;
     pi.mode_height = active ? active.height : 0;
-    adaptive_last_request = "";
+    adaptive_last_geometry = null;
+    if (!had_modes || changed_display || (adaptive_resolution && adaptive_last_request &&
+        active && (active.width != adaptive_requested_width || active.height != adaptive_requested_height))) {
+        adaptive_last_request = "";
+        adaptive_last_geometry = null;
+    }
     recording = handler.is_recording();
     header.update();
     scheduleAdaptiveResolution();
@@ -570,6 +782,9 @@ handler.updatePi = function(v) {
 }
 
 handler.updateDisplays = function(v) {
+    if (!v || !v[pi.current_display] ||
+        (adaptive_pending_display !== null && !v[adaptive_pending_display]))
+        suspendAdaptiveForDisplayChange();
     pi.displays = v;
     header.update();
     if (is_port_forward) {
@@ -589,6 +804,8 @@ handler.setMultipleWindowsSession = function(sessions) {
 }
 
 handler.setCurrentDisplay = function(v) {
+    if (!pi.displays || v < 0 || v >= pi.displays.length || v == pi.current_display) return;
+    suspendAdaptiveForDisplayChange(v);
     pi.current_display = v;
     handler.switch_display(v);
     header.update();
@@ -681,11 +898,19 @@ handler.updateBlockInputState = function(input_blocked) {
 }
 
 handler.switchDisplay = function(i, resolutions, w, h) {
-    if (pi.current_display != i) adaptive_last_request = "";
+    if (adaptive_pending_display !== null && i != adaptive_pending_display) return;
+    adaptive_pending_display = null;
+    if (pi.current_display != i) {
+        adaptive_last_request = "";
+        adaptive_last_geometry = null;
+        self.timer(0, verifyAdaptiveRequest);
+    }
     pi.current_display = i;
     pi.resolutions = resolutions;
+    adaptive_last_geometry = null;
     pi.mode_width = w;
     pi.mode_height = h;
+    adaptive_peer_ready = true;
     header.update();
     scheduleAdaptiveResolution();
 }
@@ -697,19 +922,42 @@ function updateWindowToolbarPosition() {
         var w1 = el.box(#width, #border);
         var w2 = $(header).box(#width, #border);
         var x = (w2 - w1) / 2 / scaleFactor;
+        if (is_win && !is_file_transfer && !is_port_forward) {
+            var label = $(header caption);
+            // Reserve the centered toolbar without shrinking the caption hit area.
+            var start = $(div.window-icon).box(#width, #border) / scaleFactor;
+            var edge = x - 6;
+            var padding = w2 / scaleFactor - (edge > start ? edge : start);
+            label.style["padding-right"] = padding + "px";
+        }
         el.style.set {
             left: x + "px",
             display: "block",
         };
     });
 }
+if (is_win && !is_file_transfer && !is_port_forward) {
+    updateWindowToolbarPosition();
+    view.on("resolutionchange", function() { updateWindowToolbarPosition(); });
+}
+
+// Keep non-interactive areas of the title bar usable for maximize/restore.
+if (is_win) {
+    $(header).on("dblclick", function(evt) {
+        if (evt.target != $(header) && evt.target != $(caption) && evt.target != $(div.window-toolbar)) return false;
+        if (view.windowState == View.WINDOW_FULL_SCREEN) return false;
+        handler.toggle_snap_restore();
+        return true;
+    });
+}
 
 view.on("size", function() {
+    scheduleSaveDesktopWindowPlacement();
+    scheduleAdaptiveResolution();
     // ensure size is done, so add timer
     self.timer(1ms, function() {
         updateWindowToolbarPosition();
         adaptDisplay();
-        scheduleAdaptiveResolution();
     });
 });
 

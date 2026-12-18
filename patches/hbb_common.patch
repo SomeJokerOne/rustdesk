@@ -1,0 +1,131 @@
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1814,6 +1814,11 @@
+ 
+ impl PeerConfig {
+     pub fn load(id: &str) -> PeerConfig {
++        Self::load_with_origin(id).0
++    }
++
++    /// The second value is true only for a missing file; errors fail closed.
++    pub fn load_with_origin(id: &str) -> (PeerConfig, bool) {
+         let _lock = CONFIG.read().unwrap();
+         match confy::load_path(Self::path(id)) {
+             Ok(config) => {
+@@ -1836,16 +1841,16 @@
+                 }
+                 // Credentials must not reach general-purpose peer settings or UI data.
+                 config.trusted_device_v2.clear();
+-                config
++                (config, false)
+             }
+             Err(err) => {
+                 if let confy::ConfyError::GeneralLoadError(err) = &err {
+                     if err.kind() == std::io::ErrorKind::NotFound {
+-                        return Default::default();
++                        return (Default::default(), true);
+                     }
+                 }
+                 log::error!("Failed to load peer config '{}': {}", id, err);
+-                Default::default()
++                (Default::default(), false)
+             }
+         }
+     }
+@@ -2499,6 +2504,11 @@
+ }
+ 
+ impl UserDefaultConfig {
++    /// True for a configured user, managed-default, or forced quality value.
++    pub fn has_configured_image_quality() -> bool {
++        Self::load().get_after(keys::OPTION_IMAGE_QUALITY).is_some()
++    }
++
+     fn read(key: &str) -> String {
+         let mut cfg = USER_DEFAULT_CONFIG.write().unwrap();
+         // we do so, because default config may changed in another process, but we don't sync it
+--- a/src/proxy.rs
++++ b/src/proxy.rs
+@@ -412,6 +412,7 @@
+                     addr,
+                     None,
+                     0,
++                    None,
+                 ))
+             }
+             ProxyScheme::Https { .. } => {
+@@ -452,6 +453,7 @@
+                     addr,
+                     None,
+                     0,
++                    None,
+                 ))
+             }
+             ProxyScheme::Socks5 { .. } => {
+@@ -479,6 +481,7 @@
+                     addr,
+                     None,
+                     0,
++                    None,
+                 ))
+             }
+         };
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -277,6 +277,14 @@
+         }
+     }
+ 
++    /// Only direct TCP streams expose a confirmed remote socket address.
++    pub fn direct_tcp_peer_addr(&self) -> Option<SocketAddr> {
++        match self {
++            Self::Tcp(tcp) => tcp.peer_addr(),
++            _ => None,
++        }
++    }
++
+     #[inline]
+     pub fn from(stream: TcpStream, stream_addr: SocketAddr) -> Self {
+         Self::Tcp(tcp::FramedStream::from(stream, stream_addr))
+--- a/src/tcp.rs
++++ b/src/tcp.rs
+@@ -67,6 +67,7 @@
+     pub SocketAddr,
+     pub Option<Encrypt>,
+     pub u64,
++    pub Option<SocketAddr>,
+ );
+ 
+ impl Deref for FramedStream {
+@@ -136,12 +137,14 @@
+             match result {
+                 Ok(stream) => {
+                     stream.set_nodelay(true).ok();
++                    let peer_addr = stream.peer_addr().ok();
+                     let addr = stream.local_addr()?;
+                     return Ok(Self(
+                         Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                         addr,
+                         None,
+                         0,
++                        peer_addr,
+                     ));
+                 }
+                 Err(err) => last_error = Some(err),
+@@ -171,6 +174,8 @@
+         self.1
+     }
+ 
++    pub fn peer_addr(&self) -> Option<SocketAddr> { self.4 }
++
+     pub fn set_send_timeout(&mut self, ms: u64) {
+         self.3 = ms;
+     }
+@@ -181,6 +186,7 @@
+             addr,
+             None,
+             0,
++            None,
+         )
+     }
+ 

@@ -490,3 +490,11 @@ div.user-session select {
   color: color(text);
   padding-left: 0.5em;
 }
+
+header caption.peer-name {
+  @ELLIPSIS;
+  text-align: left;
+  vertical-align: middle;
+  min-width: 0;
+  font-weight: 600;
+}

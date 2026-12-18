@@ -23,66 +23,307 @@ var scroll_body = $(body);
 var peer_platform = "";
 self.attributes.toggleClass("darktheme", handler.is_dark_theme());
 var adaptive_resolution = handler.get_option("adaptive-resolution") == "Y";
-var adaptive_generation = 0;
-var adaptive_last_request = "";
+var manual_resolution_fit = handler.get_option("manual-resolution-fit") == "Y";
 
-// Keep this pure: select only a mode advertised by the active remote display.
-// Prefer close dimensions, with a small penalty for modes requiring downscaling.
+var adaptive_last_request = "";
+var adaptive_target_text = "";
+var adaptive_request_state = "";
+var adaptive_requested_width = 0;
+var adaptive_requested_height = 0;
+var adaptive_requested_display = -1;
+var adaptive_retry_count = 0;
+var adaptive_last_geometry = null;
+var adaptive_geometry_dirty = false;
+var adaptive_peer_ready = false;
+
+// Preserve the viewport aspect ratio; true fullscreen remains native-sized.
+function adaptiveTargetForViewport(width, height, expanded, scale=100) {
+    if (width <= 0 || height <= 0) return [0,0];
+    if (expanded || !validAdaptiveResolutionScale(scale) || scale == 100) return [width,height];
+    return [Math.round(width*scale/100.0),Math.round(height*scale/100.0)];
+}
+
+function validAdaptiveResolutionScale(scale) {
+    return scale >= 75 && scale <= 200 && Math.floor(scale) == scale;
+}
+
+function readAdaptiveResolutionScale() {
+    var saved=handler.get_option("adaptive-resolution-scale");
+    if (!saved) return 100;
+    var scale=saved.toInteger();
+    return validAdaptiveResolutionScale(scale) && (scale+"") == saved ? scale : 100;
+}
+
+var adaptive_resolution_scale = readAdaptiveResolutionScale();
+
+function setAdaptiveResolutionScale(scale) {
+    if (!validAdaptiveResolutionScale(scale)) return;
+    adaptive_resolution_scale=scale;
+    handler.set_option("adaptive-resolution-scale",scale+"");
+    if (adaptive_resolution) setAdaptiveResolution(true);
+}
+
+function adaptiveAvailableArea(width, height, bodyWidth, bodyHeight) {
+    // A measured body accounts for the caption and non-client frame. Cap it
+    // at the client area so content overflow cannot inflate the target.
+    if (bodyWidth > 0 && bodyWidth < width) width=bodyWidth;
+    if (bodyHeight > 0 && bodyHeight < height) height=bodyHeight;
+    return [width,height];
+}
+
+function adaptiveWindowGeometry(viewportWidth, viewportHeight, monitorWidth, monitorHeight, fullscreen) {
+    if (fullscreen) return [monitorWidth,monitorHeight];
+    return [viewportWidth,viewportHeight];
+}
+
+// Fraction of the viewport occupied by an undistorted, fully visible desktop.
+function adaptiveAspectFill(mode, width, height) {
+    if (!mode || mode.width <= 0 || mode.height <= 0 || width <= 0 || height <= 0) return 0;
+    // Sciter's TIScript distinguishes integer and float arithmetic. Always
+    // promote pixel dimensions before calculating fractional fit.
+    var rw=(1.0*mode.width)/width;
+    var rh=(1.0*mode.height)/height;
+    return rw < rh ? rw/rh : rh/rw;
+}
+
+// Prefer a close aspect ratio to minimize unused space, then a close size for
+// readable text. Weight the longer viewport dimension slightly more heavily.
 function chooseAdaptiveResolution(modes, width, height) {
     if (!modes || width <= 0 || height <= 0) return null;
     var best = null;
     var best_score = 999999;
+    var widthWeight=width >= height ? 0.65 : 0.35;
     for (var i = 0; i < modes.length; i++) {
         var mode = modes[i];
         if (!mode || mode.width <= 0 || mode.height <= 0) continue;
-        var rw = mode.width / width;
-        var rh = mode.height / height;
-        var score = Math.abs(rw - 1) + Math.abs(rh - 1);
-        score += 0.25 * (Math.max(0, rw - 1) + Math.max(0, rh - 1));
-        // Prefer matching aspect ratios to minimize unused viewport space.
-        score += 0.2 * Math.abs(rw - rh);
-        if (score < best_score) {
-            best = mode;
-            best_score = score;
+        var dw=(1.0*mode.width)/width-1.0;
+        var dh=(1.0*mode.height)/height-1.0;
+        var aspectLoss=1-adaptiveAspectFill(mode,width,height);
+        // Differences below 1.5% are visually negligible; choose size instead.
+        var aspectPenalty=aspectLoss > 0.015 ? aspectLoss-0.015 : 0;
+        var score=4*aspectPenalty+
+            widthWeight*dw*dw+(1-widthWeight)*dh*dh;
+        if (score < best_score || (score == best_score && best &&
+            (mode.width < best.width || (mode.width == best.width && mode.height < best.height)))) {
+            best=mode;
+            best_score=score;
         }
     }
     return best;
 }
 
+function sameAdaptiveGeometry(previous, display, width, height, expanded) {
+    return previous && previous.display == display &&
+        previous.expanded == expanded &&
+        previous.width == width && previous.height == height;
+}
+
+function setManualResolutionFit(on) {
+    manual_resolution_fit = on;
+    handler.set_option("manual-resolution-fit", on ? "Y" : "");
+}
+
+function adaptiveViewportSize() {
+    var (w,h)=view.box(#dimension,#client);
+    if (view.windowState != View.WINDOW_FULL_SCREEN) {
+        var header_height=$(header).box(#height,#border);
+        h-=header_height;
+        // The custom normal window has a one-pixel border on each edge.
+        if (view.windowState != View.WINDOW_MAXIMIZED) { w-=2; h-=2; }
+        // Do not clamp to the remote-dependent body during startup or resize.
+        // The native client rectangle is the stable, peer-independent geometry.
+        return [w,h];
+    }
+    return [w,h];
+}
+
+function adaptiveModeMatches() {
+    return pi && pi.current_display == adaptive_requested_display &&
+        (pi.mode_width || display_width) == adaptive_requested_width &&
+        (pi.mode_height || display_height) == adaptive_requested_height;
+}
+
+function adaptiveRequestedModeAvailable() {
+    if (!pi || !pi.resolutions) return false;
+    for (var mode in pi.resolutions) {
+        if (mode && mode.width == adaptive_requested_width && mode.height == adaptive_requested_height) return true;
+    }
+    return false;
+}
+
+// Save only local geometry, supported mode dimensions and the outcome, not
+// credentials, content, or connection addresses. Read from the group screen.
+function saveAdaptiveDiagnostic() {
+    if (!adaptive_resolution || !pi || !adaptive_target_text) return;
+    // Diagnostics are best effort; never let a reporting error interrupt a
+    // resolution change or the native window resize callback.
+    try {
+        var report=adaptive_target_text + "; captured " + display_width + "x" + display_height
+            + "; " + adaptive_request_state;
+        try {
+            var (mw,mh)=view.screenBox(#frame,#dimension);
+            var (aw,ah)=view.screenBox(#workarea,#dimension);
+            var hh=$(header).box(#height,#border);
+            report += "\nMonitor " + mw + "x" + mh + "; work area " + aw + "x" + ah
+                + "; toolbar " + hh + "px; " + viewportGeometryText();
+            var modes=[];
+            for (var m in pi.resolutions) {
+                if (m && m.width > 0 && m.height > 0) modes.push(m.width + "x" + m.height);
+            }
+            report += "\nAdvertised: " + modes.join(", ");
+        } catch (_) {}
+        handler.set_option("adaptive-last-diagnostic",report);
+    } catch (_) {}
+}
+
+function updateAdaptiveStatus(status) {
+    if (adaptive_request_state != status) {
+        adaptive_request_state=status;
+        try { if (header) header.update(); } catch (_) {}
+        saveAdaptiveDiagnostic();
+    }
+}
+
+function verifyAdaptiveRequest() {
+    if (!adaptive_resolution || !adaptive_peer_ready || adaptive_geometry_dirty || !adaptive_last_request ||
+        !pi || pi.current_display != adaptive_requested_display ||
+        view.windowState == View.WINDOW_MINIMIZED || !keyboard_enabled) return false;
+    if (!adaptiveRequestedModeAvailable()) {
+        adaptive_last_request = "";
+        updateAdaptiveStatus("Requested resolution is no longer available");
+        return false;
+    }
+    if (adaptiveModeMatches()) {
+        updateAdaptiveStatus("Remote applied selected resolution");
+    } else if (adaptive_retry_count < 1) {
+        adaptive_retry_count++;
+        handler.change_resolution(adaptive_requested_display,adaptive_requested_width,adaptive_requested_height);
+        updateAdaptiveStatus("Awaiting remote resolution (retrying once)");
+        return true; // repeat the verification timer once
+    } else {
+        updateAdaptiveStatus("Remote did not report selected resolution");
+    }
+    return false;
+}
+
+var adaptive_previous_msgbox_retry = handler.msgbox_retry;
+handler.msgbox_retry = function(type, title, text, link, hasRetry) {
+    if (hasRetry || (type == "error" && title == "Connection Error")) {
+        adaptive_peer_ready = false;
+        adaptive_geometry_dirty = false;
+        adaptive_last_request = "";
+        adaptive_last_geometry = null;
+        self.timer(0, applyAdaptiveResolution);
+        self.timer(0, verifyAdaptiveRequest);
+    }
+    adaptive_previous_msgbox_retry(type, title, text, link, hasRetry);
+}
+
+function viewportGeometryText() {
+    var (ww, wh) = view.box(#dimension, #client);
+    var (bw, bh) = $(body).box(#dimension, #border);
+    var (vw, vh) = handler.box(#dimension, #border);
+    return String.printf("Window %dx%d; viewport %dx%d; image %dx%d", ww, wh, bw, bh, vw, vh);
+}
+
 function setAdaptiveResolution(on) {
     adaptive_resolution = on;
     handler.set_option("adaptive-resolution", on ? "Y" : "");
-    adaptive_generation++;
+
     adaptive_last_request = "";
-    adaptDisplay();
+    adaptive_last_geometry = null;
+    adaptive_geometry_dirty = false;
+    adaptive_request_state = "";
+    adaptive_target_text = "";
+    self.timer(0, verifyAdaptiveRequest);
     if (on) scheduleAdaptiveResolution();
+    else self.timer(0, applyAdaptiveResolution);
+    adaptDisplay();
 }
 
 function scheduleAdaptiveResolution() {
     if (!adaptive_resolution || is_file_transfer || is_port_forward) return;
-    var generation = ++adaptive_generation;
-    self.timer(500ms, function() {
-        if (generation != adaptive_generation || !adaptive_resolution ||
-            view.windowState == View.WINDOW_MINIMIZED || !keyboard_enabled ||
-            !pi || !pi.resolutions || pi.current_display == undefined ||
-            !display_width || !display_height) return;
-        var w = $(body).box(#width, #border);
-        var h = $(body).box(#height, #border);
-        if (view.windowState == View.WINDOW_FULL_SCREEN) {
-            var (sx, sy, sw, sh) = view.screenBox(#frame, #rectw);
-            w = sw;
-            h = sh;
-        }
-        if (w <= 0 || h <= 0) return;
-        var best = chooseAdaptiveResolution(pi.resolutions, w, h);
-        if (!best) return;  // Fit the existing image if no mode list was supplied.
-        var key = pi.current_display + ":" + best.width + "x" + best.height;
-        if (key == adaptive_last_request) return;
-        adaptive_last_request = key;
-        if (best.width == (pi.mode_width || display_width) &&
-            best.height == (pi.mode_height || display_height)) return;
-        handler.change_resolution(pi.current_display, best.width, best.height);
-    });
+    adaptive_geometry_dirty = true;
+    self.timer(0, verifyAdaptiveRequest);
+    self.timer(500ms, applyAdaptiveResolution);
+}
+
+function applyAdaptiveResolution() {
+    adaptive_geometry_dirty = false;
+    try {
+        return applyAdaptiveResolutionCore();
+    } catch (e) {
+        try { handler.set_option("adaptive-last-diagnostic","Adaptive decision failed: " + e); } catch (_) {}
+        return false;
+    }
+}
+
+function applyAdaptiveResolutionCore() {
+    if (!adaptive_resolution || !adaptive_peer_ready || view.windowState == View.WINDOW_MINIMIZED || !keyboard_enabled ||
+        !pi || !pi.resolutions || !display_width || !display_height) return false;
+    var fullscreen = view.windowState == View.WINDOW_FULL_SCREEN;
+    var mw=0, mh=0;
+    if (fullscreen) {
+        var (mx, my, monitor_width, monitor_height) = view.screenBox(#frame, #rectw);
+        mw=monitor_width; mh=monitor_height;
+    }
+    var viewport = adaptiveViewportSize();
+    // Maximized is still a window: its measured client area already reflects
+    // the taskbar reservation (including auto-hide) and its own toolbar.
+    var geometry = adaptiveWindowGeometry(viewport[0],viewport[1],mw,mh,fullscreen);
+    var w = geometry[0];
+    var h = geometry[1];
+    if (w <= 0 || h <= 0) return false;
+    var display = pi.current_display;
+    if (adaptive_last_request && sameAdaptiveGeometry(adaptive_last_geometry,display,w,h,fullscreen)) {
+        if (adaptiveModeMatches()) {
+            self.timer(0, verifyAdaptiveRequest);
+            updateAdaptiveStatus("Remote applied selected resolution");
+        } else self.timer(3000ms, verifyAdaptiveRequest);
+        return false;
+    }
+    var size = String.printf("%d:%dx%d", display, w.toInteger(), h.toInteger());
+    var desired=adaptiveTargetForViewport(w,h,fullscreen,adaptive_resolution_scale);
+    var targetWidth=desired[0];
+    var targetHeight=desired[1];
+    var best = chooseAdaptiveResolution(pi.resolutions, targetWidth, targetHeight);
+    if (!best) {
+        adaptive_last_request="";
+        self.timer(0, verifyAdaptiveRequest);
+        adaptive_target_text="No selectable remote resolutions advertised";
+        updateAdaptiveStatus("Cannot change resolution automatically");
+        return false;
+    }
+    var target = String.printf("Target %dx%d; selected %dx%d; fit %d", targetWidth.toInteger(), targetHeight.toInteger(), best.width, best.height, (100*adaptiveAspectFill(best,w,h)).toInteger()) + "%";
+    if (target != adaptive_target_text) {
+        adaptive_target_text = target;
+        try { if (header) header.update(); } catch (_) {}
+    }
+    adaptive_last_geometry = {display:display,width:w,height:h,expanded:fullscreen};
+    var key = String.printf("%d:%dx%d", display, best.width, best.height);
+    if (key == adaptive_last_request) {
+        if (adaptiveModeMatches()) {
+            self.timer(0, verifyAdaptiveRequest);
+            updateAdaptiveStatus("Remote applied selected resolution");
+        } else self.timer(3000ms, verifyAdaptiveRequest);
+        saveAdaptiveDiagnostic();
+        return false;
+    }
+    adaptive_last_request = key;
+    adaptive_requested_display = display;
+    adaptive_requested_width = best.width;
+    adaptive_requested_height = best.height;
+    adaptive_retry_count = 0;
+    if (adaptiveModeMatches()) {
+        updateAdaptiveStatus("Remote applied selected resolution");
+    } else {
+        handler.change_resolution(display, best.width, best.height);
+        self.timer(3000ms,verifyAdaptiveRequest);
+        updateAdaptiveStatus("Awaiting remote resolution");
+        try { stdout.println("Adaptive resolution request: " + key + " for window " + size); } catch (_) {}
+    }
+    saveAdaptiveDiagnostic();
+    return false;
 }
 
 handler.setDisplay = function(x, y, w, h, cursor_embedded, scale) {
@@ -97,6 +338,11 @@ handler.setDisplay = function(x, y, w, h, cursor_embedded, scale) {
     adaptDisplay();
     if (changed && header) header.update();
     if (first_display) scheduleAdaptiveResolution();
+    if (adaptive_resolution && adaptive_last_request && adaptiveModeMatches()) {
+        self.timer(0, verifyAdaptiveRequest);
+        updateAdaptiveStatus("Remote applied selected resolution");
+    }
+    if (changed) saveAdaptiveDiagnostic();
     if (recording) handler.record_screen(true, 0, w, h);
 }
 
@@ -120,7 +366,8 @@ function adaptDisplay() {
     if (!w || !h) return;
     // Adaptive mode always fits the whole remote desktop, even when the peer
     // cannot change its resolution or the requested change is still in flight.
-    var style = adaptive_resolution ? "shrink" : handler.get_view_style();
+    var fit_window = adaptive_resolution || manual_resolution_fit;
+    var style = fit_window ? "shrink" : handler.get_view_style();
     display_scale = 1.;
     cursor_scale = 1.;
     var (sx, sy, sw, sh) = view.screenBox(view.windowState == View.WINDOW_FULL_SCREEN ? #frame : #workarea, #rectw);
@@ -151,7 +398,7 @@ function adaptDisplay() {
             var scale_x = bw.toFloat() / w;
             var scale_y = bh.toFloat() / h;
             var scale = scale_x < scale_y ? scale_x : scale_y;
-            if ((scale > 1 && style == "stretch") ||
+            if (fit_window || (scale > 1 && style == "stretch") ||
                 (scale < 1 && style == "shrink")) {
                 display_scale = scale;
                 w = w * scale;
@@ -581,6 +828,83 @@ handler.setCursorPosition = function(x, y) {
     }
 }
 
+var workarea_offset = 0;
+var size_adapted;
+
+// Choose by overlap with real work areas, not by an arbitrary desktop coordinate limit.
+function windowMin(a, b) { return a < b ? a : b; }
+function windowMax(a, b) { return a > b ? a : b; }
+
+function chooseSavedWindowArea(r, areas) {
+    if (!r || r.length < 4 || r[2] <= 0 || r[3] <= 0) return -1;
+    var best = -1;
+    var bestOverlap = 0;
+    for (var i = 0; i < areas.length; ++i) {
+        var a = areas[i];
+        var left = windowMax(r[0], a[0]);
+        var top = windowMax(r[1], a[1]);
+        var right = windowMin(r[0] + r[2], a[0] + a[2]);
+        var bottom = windowMin(r[1] + r[3], a[1] + a[3]);
+        var overlap = windowMax(0, right - left) * windowMax(0, bottom - top);
+        if (overlap > bestOverlap) {
+            best = i;
+            bestOverlap = overlap;
+        }
+    }
+    return best;
+}
+
+function fitSavedWindow(r, a) {
+    // Native snapped windows can extend a few invisible border pixels outside workarea.
+    var border = 16;
+    if (r[0] >= a[0] - border && r[1] >= a[1] - border &&
+        r[0] + r[2] <= a[0] + a[2] + border &&
+        r[1] + r[3] <= a[1] + a[3] + border) return r;
+    var w = windowMin(r[2], a[2]);
+    var h = windowMin(r[3], a[3]);
+    var x = windowMax(a[0], windowMin(r[0], a[0] + a[2] - w));
+    var y = windowMax(a[1], windowMin(r[1], a[1] + a[3] - h));
+    return [x, y, w, h];
+}
+
+function restoreSavedDesktopWindow(r) {
+    if (!r || r.length < 4 || r[2] <= 0 || r[3] <= 0) return false;
+    var areas = [];
+    for (var i = 0; i < View.screens; ++i) {
+        var (x, y, w, h) = view.screenBox(i, #workarea, #rectw);
+        areas.push([x, y, w, h]);
+    }
+    var index = chooseSavedWindowArea(r, areas);
+    var (sx, sy, sw, sh) = view.screenBox(#workarea, #rectw);
+    var a = index >= 0 ? areas[index] : [sx, sy, sw, sh];
+    var target = fitSavedWindow(r, a);
+    view.move(target[0], target[1], target[2], target[3]);
+    if (Math.abs(r[2] - a[2]) <= 16 && Math.abs(r[3] - a[3]) <= 16 &&
+        Math.abs(r[0] - a[0]) <= 16 && Math.abs(r[1] - a[1]) <= 16)
+        view.windowState = View.WINDOW_MAXIMIZED;
+    return true;
+}
+
+// Snap eligibility is a native window property, not a peer setting.
+function scheduleSnapStyleCheck() {
+    if (is_win && !is_file_transfer && !is_port_forward) {
+        self.timer(150ms, repairSnapWindowStyle);
+        self.timer(1000ms, retrySnapWindowStyle);
+    }
+}
+
+function repairSnapWindowStyle() {
+    if (!is_win || is_file_transfer || is_port_forward) return false;
+    if (view.windowState == View.WINDOW_SHOWN || view.windowState == View.WINDOW_MAXIMIZED) {
+        try { handler.ensure_snap_window_style(); } catch (_) { return false; }
+    }
+    return false;
+}
+
+function retrySnapWindowStyle() {
+    return repairSnapWindowStyle();
+}
+
 function self.ready() {
     var w = scaleIt(960);
     var h = scaleIt(640);
@@ -592,49 +916,71 @@ function self.ready() {
             centerize(w, h);
         }
     } else {
-        centerize(w, h);
+        // Restore before connecting, so the first frame cannot re-center a saved window.
+        if (is_win && restoreSavedDesktopWindow(handler.get_size())) size_adapted = true;
+        else centerize(w, h);
     }
+    scheduleSnapStyleCheck();
     if (!is_port_forward) connecting();
     if (is_file_transfer) initializeFileTransfer();
     if (is_port_forward) initializePortForward();
 }
 
-var workarea_offset = 0;
-var size_adapted;
 handler.adaptSize = function() {
     if (size_adapted) return;
     size_adapted = true;
-    var (sx, sy, sw, sh) = view.screenBox(#workarea, #rectw);
-    var (fx, fy, fw, fh) = view.screenBox(#frame, #rectw);
-    if (is_osx) workarea_offset = sy;
     var r = handler.get_size();
-    if (isReasonableSize(r) && r[2] > 0) {
-        if (r[2] >= fw && r[3] >= fh && !is_linux) {
-            view.windowState = View.WINDOW_FULL_SCREEN;
-            stdout.println("Initialize to full screen");
-        } else if (r[2] >= sw && r[3] >= sh) {
+    if (is_win && restoreSavedDesktopWindow(r)) return;
+    var saved = isReasonableSize(r) && r[2] > 0 && r[3] > 0;
+    if (saved) view.move(r[0], r[1], scaleIt(960), scaleIt(640));
+    var (sx, sy, sw, sh) = view.screenBox(#workarea, #rectw);
+    if (is_osx) workarea_offset = sy;
+    if (saved) {
+        var target = fitSavedWindow(r, [sx, sy, sw, sh]);
+        view.move(target[0], target[1], target[2], target[3]);
+        if (Math.abs(r[2]-sw) <= 16 && Math.abs(r[3]-sh) <= 16)
             view.windowState = View.WINDOW_MAXIMIZED;
-            stdout.println("Initialize to full screen");
-        } else {
-            view.move(r[0], r[1], r[2], r[3]);
-        }
     } else {
-        var w = handler.box(#width, #border)
-        var h = handler.box(#height, #border)
+        var w = handler.box(#width, #border);
+        var h = handler.box(#height, #border);
         if (w >= sw || h >= sh) {
             view.windowState = View.WINDOW_MAXIMIZED;
             return;
         }
-        // extra for border
-        var extra = 2;
-        centerize(w + extra, handler.box(#height, #border) + h + extra);
+        centerize(w + 2, handler.box(#height, #border) + h + 2);
     }
 }
+
+function saveDesktopWindowPlacement() {
+    if (!size_adapted || is_file_transfer || is_port_forward) return false;
+    if (view.windowState == View.WINDOW_MINIMIZED || view.windowState == View.WINDOW_FULL_SCREEN) return false;
+    var (x, y, w, h) = view.box(#rectw, #border, #screen);
+    if (w > 0 && h > 0) handler.save_size(x, y, w, h);
+    return false;
+}
+
+function scheduleSaveDesktopWindowPlacement() {
+    if (is_win && size_adapted && !is_file_transfer && !is_port_forward)
+        self.timer(500ms, saveDesktopWindowPlacement);
+}
+
+if (is_win) {
+    view.on("replacement-end", function() {
+        scheduleSaveDesktopWindowPlacement();
+        scheduleAdaptiveResolution();
+    });
+}
+view.on("move", function() { scheduleAdaptiveResolution(); });
+view.on("resolutionchange", function() { scheduleAdaptiveResolution(); });
 
 function self.closing() {
     var (x, y, w, h) = view.box(#rectw, #border, #screen);
     if (is_file_transfer) save_file_transfer_close_state();
-    if (is_file_transfer || is_port_forward || size_adapted) handler.save_size(x, y, w, h);
+    if (is_file_transfer || is_port_forward) handler.save_size(x, y, w, h);
+    else {
+        saveDesktopWindowPlacement();
+        saveAdaptiveDiagnostic();
+    }
     if (recording) handler.record_screen(false, 0, display_width, display_height);
 }
 
@@ -687,7 +1033,10 @@ handler.updateQualityStatus = function(speed, fps, delay, bitrate, codec_format,
 
 handler.setPermission = function(name, enabled) {
     self.timer(60ms, function() {
-    if (name == "keyboard") keyboard_enabled = enabled;
+    if (name == "keyboard") {
+        keyboard_enabled = enabled;
+        if (enabled) scheduleAdaptiveResolution();
+    }
     if (name == "audio") audio_enabled = enabled;
     if (name == "file") file_enabled = enabled;
     if (name == "clipboard") clipboard_enabled = enabled;

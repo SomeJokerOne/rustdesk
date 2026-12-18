@@ -48,6 +48,18 @@ fn build_manifest() {
     }
 }
 
+// The external-UI development build still needs the executable icon for
+// taskbar pins. Keep its existing DPI manifest behavior unchanged.
+#[cfg(all(windows, not(feature = "inline"), not(feature = "flutter")))]
+fn build_external_ui_icon() {
+    println!("cargo:rerun-if-changed=res/icon.ico");
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        let mut resource = winres::WindowsResource::new();
+        resource.set_icon("res/icon.ico");
+        resource.compile().expect("failed to embed RustDesk icon");
+    }
+}
+
 // bionic only exports getifaddrs()/freeifaddrs() from API 24, while the jniLibs
 // are built against the API 21 sysroot (flutter/ndk_*.sh). webrtc-util calls
 // them, so without this the android link fails on undefined symbols.
@@ -95,6 +107,8 @@ fn main() {
     install_android_deps();
     #[cfg(all(windows, feature = "inline"))]
     build_manifest();
+    #[cfg(all(windows, not(feature = "inline"), not(feature = "flutter")))]
+    build_external_ui_icon();
     #[cfg(windows)]
     build_windows();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();

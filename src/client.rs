@@ -2828,6 +2828,52 @@ struct ConnToken {
     session_id: u64,
 }
 
+/// Scope the LAN default to directly connected private/link-local addresses.
+pub(crate) fn is_local_direct_address(addr: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match addr {
+        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_local_direct_address(IpAddr::V4(v4));
+            }
+            let bytes = ip.octets();
+            (bytes[0] & 0xfe == 0xfc)
+                || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+        }
+    }
+}
+
+pub(crate) fn use_local_quality_default(new_peer: bool, current: &str, global_configured: bool) -> bool {
+    new_peer && current == "balanced" && !global_configured
+}
+
+#[cfg(test)]
+mod local_direct_quality_tests {
+    use super::{is_local_direct_address, use_local_quality_default};
+    #[test]
+    fn classifies_local_addresses_including_mapped_ipv4() {
+        for (address, expected) in [
+            ("192.168.0.1", true), ("10.1.2.3", true), ("172.16.0.1", true),
+            ("169.254.1.2", false), ("127.0.0.1", false), ("8.8.8.8", false),
+            ("172.32.0.1", false), ("fc00::1", true), ("fe80::1", true),
+            ("::1", false), ("2001:4860:4860::8888", false),
+            ("::ffff:192.168.1.1", true), ("::ffff:8.8.8.8", false),
+        ] {
+            assert_eq!(is_local_direct_address(address.parse().unwrap()), expected, "{address}");
+        }
+    }
+    #[test]
+    fn quality_origin_is_conservative() {
+        assert!(use_local_quality_default(true, "balanced", false));
+        assert!(!use_local_quality_default(false, "balanced", false));
+        assert!(!use_local_quality_default(true, "balanced", true));
+        for explicit in ["best", "low", "custom"] {
+            assert!(!use_local_quality_default(true, explicit, false));
+        }
+    }
+}
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
@@ -2839,6 +2885,9 @@ pub struct LoginConfigHandler {
     pub remember: bool,
     login_method: login_method::LoginMethod,
     config: PeerConfig,
+    /// Pending first-login default; persisted as ordinary quality only after peer info.
+    pub local_direct_good_quality: bool,
+    pub new_quality_peer: bool,
     pub port_forward: (String, i32),
     /// This login's `multiplex`, filled with `port_forward` under the turn
     /// lock. `port_forward_mux` says whether a mapping probes for the tunnel;
@@ -2960,7 +3009,8 @@ impl LoginConfigHandler {
         if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
-        let config = self.load_config();
+        let (config, missing) = PeerConfig::load_with_origin(&self.id);
+        self.new_quality_peer = missing && !hbb_common::config::UserDefaultConfig::has_configured_image_quality();
         self.remember = !config.password.is_empty();
         self.config = config;
 
@@ -3382,7 +3432,7 @@ impl LoginConfigHandler {
                 return None;
             }
         }
-        let q = self.image_quality.clone();
+        let q = self.effective_image_quality();
         if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {
@@ -3456,6 +3506,14 @@ impl LoginConfigHandler {
     ///
     /// * `q` - The image quality option.
     /// * `ignore_default` - Ignore the default value.
+    pub fn effective_image_quality(&self) -> String {
+        if self.local_direct_good_quality {
+            "best".to_owned()
+        } else {
+            self.image_quality.clone()
+        }
+    }
+
     fn get_image_quality_enum(&self, q: &str, ignore_default: bool) -> Option<ImageQuality> {
         if q == "low" {
             Some(ImageQuality::Low)
@@ -3546,6 +3604,8 @@ impl LoginConfigHandler {
     /// * `bitrate` - The given bitrate.
     /// * `quantizer` - The given quantizer.
     pub fn save_custom_image_quality(&mut self, image_quality: i32) -> Message {
+        self.local_direct_good_quality = false;
+        self.new_quality_peer = false;
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             custom_image_quality: image_quality << 8,
@@ -3566,6 +3626,8 @@ impl LoginConfigHandler {
     ///
     /// * `value` - The image quality.
     pub fn save_image_quality(&mut self, value: String) -> Option<Message> {
+        self.local_direct_good_quality = false;
+        self.new_quality_peer = false;
         let mut res = None;
         if let Some(q) = self.get_image_quality_enum(&value, false) {
             let mut misc = Misc::new();
@@ -3677,7 +3739,14 @@ impl LoginConfigHandler {
             hostname: pi.hostname.clone(),
             platform: pi.platform.clone(),
         };
-        let mut config = self.load_config();
+        let (mut config, still_missing) = PeerConfig::load_with_origin(&self.id);
+        if !pi.displays.is_empty() && self.new_quality_peer && self.local_direct_good_quality && still_missing
+            && config.image_quality == "balanced"
+            && !hbb_common::config::UserDefaultConfig::has_configured_image_quality() {
+            config.image_quality = "best".to_owned();
+        }
+        self.local_direct_good_quality = false;
+        self.new_quality_peer = false;
         config.info = serde;
         let password = self.password.clone();
         let password0 = config.password.clone();

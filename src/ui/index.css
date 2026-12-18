@@ -189,7 +189,7 @@ span.clear-input:hover {
 }
 
 div.connect-status {
-    left: 240px;
+    text-align: left;
     border-top: color(border) solid 1px;
     width: 100%;
     padding: 1em;
@@ -438,4 +438,39 @@ textarea.grey-text {
     div.eye-area > input {
         font-size: 1em;
     }
+}
+/* Keep the installed-version notice without the distracting warning fill. */
+div.install-me.installed-version-status {
+    background: color(bg);
+    color: color(text);
+}
+
+@media platform != "OSX" {
+  header.main-window-header { background: color(bg); color: color(text); }
+  header.main-window-header caption { color: color(text); margin: * 0; }
+  header.main-window-header div.window-buttons { width: 126px; height: *; position: relative; }
+  html.darktheme header.main-window-header button.window { color: #e8e8e8; }
+  html.darktheme header.main-window-header button.window:hover { background: #404040; }
+  html.darktheme header.main-window-header button.window#minimize div { border-bottom: #e8e8e8 solid 1px; }
+  html.darktheme header.main-window-header button.window#maximize div { border: #e8e8e8 solid 1px; }
+  html.darktheme header.main-window-header button.window#close div {
+    background-image: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMBAMAAACkW0HUAAAAD1BMVEUAAAD///////////////+PQt5oAAAABXRSTlMAO+hBqp3RzLsAAAAuSURBVAjXY3BkAAIRBiEDBgZGZRACMkEYxAJyQRwgV5EBSsEEoUqgGqDaoYYBALKmBEEnAGy8AAAAAElFTkSuQmCC');
+  }
+  html.darktheme header.main-window-header button.window#close:hover { background: #C42B1C; }
+  html.darktheme header.main-window-header button.window#maximize.restore div {
+    background-image: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMAQMAAABsu86kAAAABlBMVEXo6Ojo6OjLmFdfAAAAAXRSTlMAQObYZgAAAB1JREFUCNdjsP/AoCDA8P8CQ0MABipgaHBg+H8AAMfSC36WAZteAAAAAElFTkSuQmCC');
+    border: none;
+  }
+
+}
+
+div.install-me.installed-version-status > div {
+    text-align: left;
+    font-size: 1em;
+}
+div.install-me.installed-version-status > div:nth-child(1) {
+    font-size: 1.2em;
+}
+div.install-me.installed-version-status > div:nth-child(3) {
+    font-weight: normal;
 }

@@ -17,6 +17,8 @@ use crate::ui_session_interface::Session;
 use crate::{common::get_app_name, ipc, ui_interface::*};
 
 mod cm;
+#[cfg(windows)]
+mod snap_layout;
 #[cfg(feature = "inline")]
 pub mod inline;
 pub mod remote;
@@ -183,6 +185,10 @@ pub fn start(args: &mut [String]) {
             .unwrap_or("".to_owned()),
         page
     ));
+    #[cfg(windows)]
+    if page == "index.html" || page == "remote.html" {
+        snap_layout::install(frame.get_hwnd() as _);
+    }
     let hide_cm = *cm::HIDE_CM.lock().unwrap();
     if !args.is_empty() && args[0] == "--cm" && hide_cm {
         // run_app calls expand(show) + run_loop, we use collapse(hide) + run_loop instead to create a hidden window
@@ -429,6 +435,10 @@ impl UI {
         v.push(x.status_num);
         v.push(x.key_confirmed);
         v.push(x.id);
+        #[cfg(windows)]
+        v.push(if x.status_num == -1 { confirmed_direct_session_count() as i32 } else { 0 });
+        #[cfg(not(windows))]
+        v.push(0);
         v
     }
 
@@ -488,6 +498,10 @@ impl UI {
 
     fn send_wol(&mut self, id: String) {
         crate::lan::send_wol(id)
+    }
+
+    fn close_group_peer(&mut self, id: String) -> bool {
+        close_group_peer(id)
     }
 
     fn new_remote(&mut self, id: String, remote_type: String, force_relay: bool) {
@@ -742,6 +756,7 @@ impl sciter::EventHandler for UI {
         fn set_remote_id(String);
         fn closing(i32, i32, i32, i32);
         fn get_size();
+        fn close_group_peer(String);
         fn new_remote(String, String, bool);
         fn send_wol(String);
         fn remove_peer(String);

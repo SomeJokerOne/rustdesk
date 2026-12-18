@@ -66,6 +66,8 @@ mod updater;
 mod ui_cm_interface;
 mod ui_interface;
 mod ui_session_interface;
+#[cfg(all(windows, not(feature = "flutter")))]
+mod direct_session_event;
 
 mod hbbs_http;
 

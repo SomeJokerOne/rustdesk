@@ -37,21 +37,23 @@ lazy_static::lazy_static! {
 /// * close_state  for file path when close
 #[derive(Clone, Default)]
 pub struct SciterHandler {
-    element: Arc<Mutex<Option<Element>>>,
+    element: Arc<Mutex<Option<Arc<Element>>>>,
     close_state: HashMap<String, String>,
 }
 
 impl SciterHandler {
     #[inline]
     fn call(&self, func: &str, args: &[Value]) {
-        if let Some(ref e) = self.element.lock().unwrap().as_ref() {
+        let element = { self.element.lock().unwrap().clone() };
+        if let Some(e) = element {
             allow_err!(e.call_method(func, args));
         }
     }
 
     #[inline]
     fn call2(&self, func: &str, args: &[Value]) {
-        if let Some(ref e) = self.element.lock().unwrap().as_ref() {
+        let element = { self.element.lock().unwrap().clone() };
+        if let Some(e) = element {
             allow_err!(e.call_method(func, &super::value_crash_workaround(args)[..]));
         }
     }
@@ -452,11 +454,14 @@ impl sciter::EventHandler for SciterSession {
     }
 
     fn attached(&mut self, root: HELEMENT) {
-        *self.element.lock().unwrap() = Some(Element::from(root));
+        let element = Arc::new(Element::from(root));
+        let old = { self.element.lock().unwrap().replace(element) };
+        drop(old);
     }
 
     fn detached(&mut self, _root: HELEMENT) {
-        *self.element.lock().unwrap() = None;
+        let old = { self.element.lock().unwrap().take() };
+        drop(old);
         self.sender.write().unwrap().take().map(|sender| {
             sender.send(Data::Close).ok();
         });
@@ -518,6 +523,8 @@ impl sciter::EventHandler for SciterSession {
         fn is_xfce();
         fn get_id();
         fn get_default_pi();
+        fn ensure_snap_window_style();
+        fn toggle_snap_restore();
         fn get_option(String);
         fn get_local_option(String);
         fn is_dark_theme();
@@ -608,6 +615,31 @@ impl sciter::EventHandler for SciterSession {
 }
 
 impl SciterSession {
+    fn toggle_snap_restore(&mut self) {
+        #[cfg(windows)]
+        {
+            let element = self.element.try_lock().ok().and_then(|element| element.clone());
+            if let Some(element) = element {
+                super::snap_layout::toggle_caption_window(element.get_hwnd(true) as _);
+            }
+        }
+    }
+
+    fn ensure_snap_window_style(&mut self) {
+        #[cfg(windows)]
+        {
+            let element = match self.element.try_lock() {
+                Ok(element) => element.clone(),
+                Err(_) => None,
+            };
+            let hwnd = element.as_ref().map(|e| e.get_hwnd(true));
+            if let Some(hwnd) = hwnd {
+                super::snap_layout::restore_windowed_style(hwnd as _);
+            }
+        }
+    }
+
+
     pub fn new(cmd: String, id: String, password: String, args: Vec<String>) -> Self {
         let force_relay = args.contains(&"--relay".to_string());
         let session: Session<SciterHandler> = Session {

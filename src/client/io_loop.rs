@@ -86,6 +86,7 @@ pub struct Remote<T: InvokeUiSession> {
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
     is_connected: bool,
+    quality_round: u32,
     // Whether the scheduled initial snapshot may still be sent.
     // The connection loop clears this when handling its result or a live clipboard update.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -140,6 +141,7 @@ impl<T: InvokeUiSession> Remote<T> {
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
+            quality_round: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             initial_clipboard_pending: false,
             first_frame: false,
@@ -162,6 +164,14 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        self.quality_round = round;
+        #[cfg(all(windows, not(feature = "flutter")))]
+        {
+            let state = self.handler.connection_round_state.lock().unwrap();
+            if !state.is_round_gt(round) {
+                self.handler.lc.write().unwrap().local_direct_good_quality = false;
+            }
+        }
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -465,12 +475,15 @@ impl<T: InvokeUiSession> Remote<T> {
 
     fn handle_disconnected(&self, round: u32) {
         // set_disconnected_ok is used to check if new connection round is started.
-        let _set_disconnected_ok = self
-            .handler
-            .connection_round_state
-            .lock()
-            .unwrap()
-            .set_disconnected(round);
+        let _set_disconnected_ok = {
+            let mut state = self.handler.connection_round_state.lock().unwrap();
+            let current = state.set_disconnected(round);
+            #[cfg(all(windows, not(feature = "flutter")))]
+            if current {
+                if let Some(event) = self.handler.direct_session_event.lock().unwrap().as_ref() { event.disconnected(); }
+            }
+            current
+        };
 
         #[cfg(not(target_os = "ios"))]
         if self.handler.is_default() && _set_disconnected_ok {
@@ -1775,6 +1788,60 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
+                        #[cfg(all(windows, not(feature = "flutter")))]
+                        {
+                        if self.handler.connection_round_state.lock().unwrap().is_round_gt(self.quality_round) { return false; }
+                        let id = self.handler.get_id();
+                        let confirmed_direct = !pi.displays.is_empty() && self.handler.is_default()
+                            && hbb_common::is_ip_str(&id) && peer.direct_tcp_peer_addr().is_some();
+                        let local_direct = !pi.displays.is_empty() && self.handler.is_default()
+                            && crate::common::is_direct_ip_access(&id)
+                            && self.handler.lc.read().unwrap().new_quality_peer
+                            && peer.direct_tcp_peer_addr().map_or(false, |a| client::is_local_direct_address(a.ip()));
+                        if local_direct {
+                        let (fresh, fresh_missing) = PeerConfig::load_with_origin(&id);
+                        let fresh_balanced = fresh.image_quality == "balanced";
+                        drop(fresh);
+                        let global_configured = hbb_common::config::UserDefaultConfig::has_configured_image_quality();
+                        let send_default_quality;
+                        {
+                            let state = self.handler.connection_round_state.lock().unwrap();
+                            if state.is_round_gt(self.quality_round) { return false; }
+                            {
+                                let mut lc = self.handler.lc.write().unwrap();
+                                let origin_matches = fresh_missing && lc.new_quality_peer;
+                                lc.local_direct_good_quality = local_direct && client::use_local_quality_default(
+                                    origin_matches, &lc.image_quality, global_configured || !fresh_balanced,
+                                );
+                                send_default_quality = lc.local_direct_good_quality;
+                            }
+                        }
+                        if send_default_quality {
+                            let mut misc = Misc::new();
+                            misc.set_option(OptionMessage { image_quality: ImageQuality::Best.into(), ..Default::default() });
+                            let mut msg = Message::new();
+                            msg.set_misc(misc);
+                            if let Err(error) = peer.send(&msg).await {
+                                log::warn!("Failed to apply direct LAN image quality: {error}");
+                                let state = self.handler.connection_round_state.lock().unwrap();
+                                if !state.is_round_gt(self.quality_round) {
+                                    self.handler.lc.write().unwrap().local_direct_good_quality = false;
+                                }
+                            }
+                        }
+                        } else {
+                            let state = self.handler.connection_round_state.lock().unwrap();
+                            if state.is_round_gt(self.quality_round) { return false; }
+                            self.handler.lc.write().unwrap().local_direct_good_quality = false;
+                        }
+                        if self.handler.connection_round_state.lock().unwrap().is_round_gt(self.quality_round) { return false; }
+                        if confirmed_direct {
+                            let state = self.handler.connection_round_state.lock().unwrap();
+                            if !state.is_round_gt(self.quality_round) {
+                                if let Some(event) = self.handler.direct_session_event.lock().unwrap().as_ref() { event.confirmed(); }
+                            }
+                        }
+                        }
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         self.set_peer_info(&pi);

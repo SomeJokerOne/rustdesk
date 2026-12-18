@@ -35,6 +35,50 @@ type Message = RendezvousMessage;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub type Children = Arc<Mutex<(bool, HashMap<(String, String), Child>)>>;
 
+#[cfg(all(windows, not(feature = "flutter")))]
+mod direct_session_events {
+    use super::*;
+    use winapi::um::{handleapi::CloseHandle, synchapi::{CreateEventW, WaitForSingleObject}};
+    use winapi::um::errhandlingapi::GetLastError;
+    use winapi::shared::winerror::ERROR_ALREADY_EXISTS;
+    use winapi::shared::minwindef::DWORD;
+    use winapi::um::winbase::WAIT_OBJECT_0;
+    use winapi::um::winnt::HANDLE;
+    struct Event(HANDLE);
+    unsafe impl Send for Event {}
+    impl Drop for Event { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
+    lazy_static::lazy_static! { static ref EVENTS: Mutex<HashMap<(String,String), Event>> = Mutex::new(HashMap::new()); }
+    pub(super) fn spawn(args: Vec<String>, key: (String,String)) -> std::io::Result<Child> {
+        let name = format!("Local\\TopoBlazer.RustDesk.{}", uuid::Uuid::new_v4());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, wide.as_ptr()) };
+        if handle.is_null() { return crate::run_me(args); }
+        let event = Event(handle);
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return crate::run_me(args); }
+        let child = std::process::Command::new(std::env::current_exe()?).args(args)
+            .env("RUSTDESK_DIRECT_SESSION_EVENT", name).spawn()?;
+        EVENTS.lock().unwrap().insert(key, event);
+        Ok(child)
+    }
+    pub(super) fn remove(key: &(String,String)) { EVENTS.lock().unwrap().remove(key); }
+    pub(super) fn count(children: &mut HashMap<(String,String), Child>) -> usize {
+        let events = EVENTS.lock().unwrap();
+        let mut count = 0;
+        for (key, child) in children.iter_mut() {
+            if let Some(event) = events.get(key) {
+                if matches!(child.try_wait(), Ok(None)) && unsafe { WaitForSingleObject(event.0, 0 as DWORD) == WAIT_OBJECT_0 } { count += 1; }
+            }
+        }
+        count
+    }
+}
+
+#[cfg(all(windows, not(feature = "flutter")))]
+pub fn confirmed_direct_session_count() -> usize {
+    let mut children = CHILDREN.lock().unwrap();
+    direct_session_events::count(&mut children.1)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct UiStatus {
     pub status_num: i32,
@@ -1274,6 +1318,8 @@ pub fn check_zombie() {
         }
         for ref id in deads.drain(..) {
             lock.1.remove(id);
+            #[cfg(windows)]
+            direct_session_events::remove(id);
         }
         if n > 0 {
             lock.0 = true;
@@ -1307,6 +1353,8 @@ pub fn new_remote(id: String, remote_type: String, force_relay: bool) {
     if let Some(c) = lock.1.get_mut(&key) {
         if let Ok(Some(_)) = c.try_wait() {
             lock.1.remove(&key);
+            #[cfg(windows)]
+            direct_session_events::remove(&key);
         } else {
             if remote_type == "rdp" {
                 allow_err!(c.kill());
@@ -1318,7 +1366,11 @@ pub fn new_remote(id: String, remote_type: String, force_relay: bool) {
             }
         }
     }
-    match crate::run_me(args) {
+    #[cfg(windows)]
+    let spawned = if remote_type == "connect" { direct_session_events::spawn(args, key.clone()) } else { crate::run_me(args) };
+    #[cfg(not(windows))]
+    let spawned = crate::run_me(args);
+    match spawned {
         Ok(child) => {
             lock.1.insert(key, child);
         }
@@ -1799,3 +1851,5 @@ mod tests {
         assert_eq!(validate_windows_service_video_save_directory("  "), None);
     }
 }
+
+include!("ui/desktop_group_close.rs");

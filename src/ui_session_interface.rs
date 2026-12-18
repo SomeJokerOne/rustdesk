@@ -71,6 +71,8 @@ pub struct Session<T: InvokeUiSession> {
     pub server_clipboard_enabled: Arc<RwLock<bool>>,
     pub last_change_display: Arc<Mutex<ChangeDisplayRecord>>,
     pub connection_round_state: Arc<Mutex<ConnectionRoundState>>,
+    #[cfg(all(windows, not(feature = "flutter")))]
+    pub direct_session_event: Arc<Mutex<Option<crate::direct_session_event::DirectSessionEvent>>>,
     pub printer_names: Arc<RwLock<HashMap<i32, String>>>,
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
@@ -264,7 +266,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_image_quality(&self) -> String {
-        self.lc.read().unwrap().image_quality.clone()
+        self.lc.read().unwrap().effective_image_quality()
     }
 
     pub fn get_custom_image_quality(&self) -> Vec<i32> {
@@ -1322,6 +1324,14 @@ impl<T: InvokeUiSession> Session<T> {
             }
         }
         let round = connection_round_state_lock.new_round();
+        #[cfg(all(windows, not(feature = "flutter")))]
+        {
+            let mut event = self.direct_session_event.lock().unwrap();
+            if event.is_none() {
+                *event = crate::direct_session_event::DirectSessionEvent::from_launcher();
+            }
+            if let Some(event) = event.as_ref() { event.disconnected(); }
+        }
         drop(connection_round_state_lock);
 
         let cloned = self.clone();

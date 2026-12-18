@@ -332,11 +332,12 @@ class SessionList: Reactor.Component {
                     <li #wol>{translate('WOL')}</li>
                     <div .separator />
                     {this.type != "lan" && <li #rename>{translate('Rename')}</li>}
-                    {this.type != "fav" && <li #remove>{translate('Remove')}</li>}
+                    {this.type != "fav" && this.type != "desktop-group" && <li #remove>{translate('Remove')}</li>}
                     {is_win && <li #shortcut>{translate('Create desktop shortcut')}</li>}
                     <li #forget-password>{translate('Forget Password')}</li>
                     {(!this.type || this.type == "fav") && <li #add-fav>{translate('Add to Favorites')}</li>}
                     {(!this.type || this.type == "fav") && <li #remove-fav>{translate('Remove from Favorites')}</li>}
+                    <li #desktop-group-member>Add to desktop group</li>
                     {this.type == "ab" && <li #edit-tag>{translate('Edit Tag')}</li>}
                 </menu>
             </popup>
@@ -400,6 +401,7 @@ class SessionList: Reactor.Component {
                 display: in_fav ? "block" : "none",
             };
         }
+        this.$(#desktop-group-member).text = getDesktopGroup().indexOf(id) >= 0 ? "Remove from desktop group" : "Add to desktop group";
         // https://sciter.com/forums/topic/replacecustomize-context-menu/
         var menu = this.$(menu#remote-context);
         current_menu_peer_id = id;
@@ -459,6 +461,9 @@ class SessionList: Reactor.Component {
                 return;
             }
             createNewConnect(id, "rdp");
+        } else if (action == "desktop-group-member") {
+            toggleDesktopGroupMember(id);
+            app.multipleSessions.update();
         } else if (action == "add-fav") {
             var favs = handler.get_fav();
             if (favs.indexOf(id) < 0) {
@@ -525,6 +530,74 @@ function getSessionsType() {
     return handler.get_local_option("show-sessions-type");
 }
 
+function normalizeDesktopGroup(ids) {
+    var members = [];
+    if (!ids || !(ids instanceof Array)) return members;
+    for (var i = 0; i < ids.length; ++i) {
+        var id = ids[i];
+        if (typeof id != "string") continue;
+        id = id.trim();
+        if (id && members.indexOf(id) < 0) members.push(id);
+    }
+    return members;
+}
+
+function getDesktopGroup() {
+    try {
+        return normalizeDesktopGroup(JSON.parse(handler.get_local_option("desktop-group-peers") || "[]"));
+    } catch (_) { return []; }
+}
+
+function toggleDesktopGroupMember(id) {
+    var members = getDesktopGroup();
+    var i = members.indexOf(id);
+    if (i < 0) members.push(id);
+    else members.splice(i, 1);
+    handler.set_local_option("desktop-group-peers", JSON.stringify(members));
+}
+
+class DesktopGroup: Reactor.Component {
+    function render() {
+        var members = getDesktopGroup();
+        if (members.length == 0) {
+            return <div style="margin:1em 0">Use a computer's menu to add it to the desktop group.</div>;
+        }
+        var sessions = members.map(function(id) { return handler.get_peer(id); });
+        return <div style="size:*">
+            <div style="margin-bottom:0.8em">
+                <button .button #launch-desktop-group>Launch group</button>
+                {is_win && <button .button #close-desktop-group>Close group</button>}
+            </div>
+            <SessionList sessions={sessions} type="desktop-group" />
+        </div>;
+    }
+
+    event click $(button#launch-desktop-group) {
+        // Use the ordinary connection path: the native launcher checks its live children
+        // and skips an existing desktop session for the same peer.
+        var members = getDesktopGroup();
+        for (var i = 0; i < members.length; ++i)
+            createNewConnect(members[i], "connect");
+    }
+
+    event click $(button#close-desktop-group) {
+        var members = getDesktopGroup();
+        var failed = [];
+        for (var id in members) {
+            try {
+                if (!handler.close_group_peer(handler.handle_relay_id(id))) failed.push(id);
+            } catch (_) {
+                msgbox("custom-error", "Close group", "This feature needs the updated development executable.");
+                return;
+            }
+        }
+        if (failed.length)
+            msgbox("custom-error", "Close group", "Could not send a normal close request to: " + failed.join(", "));
+    }
+
+
+}
+
 class Favorites: Reactor.Component {
     function render() {
         var sessions = handler.get_fav().map(function(f) {
@@ -542,6 +615,7 @@ class MultipleSessions: Reactor.Component {
                     <div style="width:*" .sessions-tab #sessions-type>
                         <span class={!type ? 'active' : 'inactive'}>{translate('Recent sessions')}</span>
                         <span #fav class={type == "fav" ? 'active' : 'inactive'}>{translate('Favorites')}</span>
+                        <span #desktop-group class={type == "desktop-group" ? 'active' : 'inactive'}>Desktop group</span>
                         {handler.is_installed() && <span #lan class={type == "lan" ? 'active' : 'inactive'}>{translate('Discovered')}</span>}
                         {!disable_account && !disable_ab && <span #ab class={type == "ab" ? 'active' : 'inactive'}>{translate('Address book')}</span>}
                     </div>
@@ -550,6 +624,7 @@ class MultipleSessions: Reactor.Component {
                 </div>
                 {!this.hidden && 
                 ((type == "fav" && <Favorites />) ||
+                (type == "desktop-group" && <DesktopGroup />) ||
                 (type == "lan" && handler.is_installed() && <LanPeers />) ||
                 (type == "ab" && !disable_account && !disable_ab && <AddressBook />) ||
                 <SessionList sessions={handler.get_recent_sessions()} />)}
