@@ -832,6 +832,12 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Data::Message(msg) => {
                 let msg = self.trusted_device.outgoing(msg);
+                #[cfg(all(windows, not(feature = "flutter")))]
+                if matches!(msg.union.as_ref(), Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)))
+                    && (!self.is_connected || !self.handler.is_text_clipboard_required())
+                {
+                    return true;
+                }
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
@@ -1964,6 +1970,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
+                            #[cfg(all(windows, not(feature = "flutter")))]
+                            crate::clipboard::update_sciter_clipboard(vec![cb], self.handler.get_permission_config());
+                            #[cfg(not(all(windows, not(feature = "flutter"))))]
                             update_clipboard(vec![cb], ClipboardSide::Client);
                         }
                         #[cfg(target_os = "ios")]
@@ -2002,6 +2011,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
                             self.initial_clipboard_pending = false;
+                            #[cfg(all(windows, not(feature = "flutter")))]
+                            crate::clipboard::update_sciter_clipboard(_mcb.clipboards, self.handler.get_permission_config());
+                            #[cfg(not(all(windows, not(feature = "flutter"))))]
                             update_clipboard(_mcb.clipboards, ClipboardSide::Client);
                         }
                         #[cfg(target_os = "ios")]

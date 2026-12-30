@@ -39,6 +39,8 @@ lazy_static::lazy_static! {
     // The clipboard content is owned by the server and passed to the clients when requested.
     // Plain text is the only exception, it does not require the server to be present.
     static ref CLIPBOARD_CTX: Arc<Mutex<Option<ClipboardContext>>> = Arc::new(Mutex::new(None));
+    #[cfg(all(windows, not(feature = "flutter")))]
+    static ref SCITER_CLIPBOARD_ID: [u8; 16] = *uuid::Uuid::new_v4().as_bytes();
 }
 
 #[cfg(not(target_os = "android"))]
@@ -257,6 +259,11 @@ fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
 
 #[cfg(not(target_os = "android"))]
 fn do_update_clipboard_(mut to_update_data: Vec<ClipboardData>, side: ClipboardSide) {
+    do_update_clipboard_with_marker(to_update_data, side.get_owner_data());
+}
+
+#[cfg(not(target_os = "android"))]
+fn do_update_clipboard_with_marker(mut to_update_data: Vec<ClipboardData>, marker: Vec<u8>) {
     let mut ctx = CLIPBOARD_CTX.lock().unwrap();
     if ctx.is_none() {
         match ClipboardContext::new() {
@@ -270,20 +277,25 @@ fn do_update_clipboard_(mut to_update_data: Vec<ClipboardData>, side: ClipboardS
         }
     }
     if let Some(ctx) = ctx.as_mut() {
-        to_update_data = append_owner_marker(to_update_data, side);
+        to_update_data = append_owner_marker_data(to_update_data, marker);
         if let Err(e) = ctx.set(&to_update_data) {
             log::debug!("Failed to set clipboard: {}", e);
         } else {
-            log::debug!("{} updated on {}", CLIPBOARD_NAME, side);
+            log::debug!("{} updated", CLIPBOARD_NAME);
         }
     }
 }
 
 #[cfg(not(target_os = "android"))]
 fn append_owner_marker(mut data: Vec<ClipboardData>, side: ClipboardSide) -> Vec<ClipboardData> {
+    append_owner_marker_data(data, side.get_owner_data())
+}
+
+#[cfg(not(target_os = "android"))]
+fn append_owner_marker_data(mut data: Vec<ClipboardData>, owner_data: Vec<u8>) -> Vec<ClipboardData> {
     let marker = ClipboardData::Special((
         RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
-        side.get_owner_data(),
+        owner_data,
     ));
     // The Windows setter stops at the first format it fails to write, so a marker placed
     // last can be skipped, leaving content RustDesk no longer recognizes as its own.
@@ -312,6 +324,21 @@ pub fn set_text_clipboard_with_owner_sync(text: &str, side: ClipboardSide) -> Re
 pub fn update_clipboard(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
     std::thread::spawn(move || {
         update_clipboard_(multi_clipboards, side);
+    });
+}
+
+// Works with: src/client/io_loop.rs. Each Sciter viewer runs in its own process.
+#[cfg(all(windows, not(feature = "flutter")))]
+pub fn update_sciter_clipboard(multi_clipboards: Vec<Clipboard>, permissions: crate::ui_session_interface::SessionPermissionConfig) {
+    std::thread::spawn(move || {
+        let data = proto::from_multi_clipboards(multi_clipboards);
+        if data.is_empty() { return; }
+        let mut marker = ClipboardSide::Client.get_owner_data();
+        if permissions.is_text_clipboard_required() {
+            marker.extend_from_slice(b"TBS1");
+            marker.extend_from_slice(&*SCITER_CLIPBOARD_ID);
+        }
+        do_update_clipboard_with_marker(data, marker);
     });
 }
 
@@ -367,7 +394,11 @@ impl ClipboardContext {
         // https://github.com/rustdesk/rustdesk/issues/9263
         // https://github.com/rustdesk/rustdesk/issues/9222#issuecomment-2329233175
         for i in 0..CLIPBOARD_GET_MAX_RETRY {
-            match self.inner.get_formats(formats) {
+            #[cfg(all(windows, not(feature = "flutter")))]
+            let result = self.inner.get_formats_with_required_special(formats, RUSTDESK_CLIPBOARD_OWNER_FORMAT);
+            #[cfg(not(all(windows, not(feature = "flutter"))))]
+            let result = self.inner.get_formats(formats);
+            match result {
                 Ok(data) => {
                     return Ok(data
                         .into_iter()
@@ -416,7 +447,11 @@ impl ClipboardContext {
         if !force {
             for c in data.iter() {
                 if let ClipboardData::Special((s, d)) = c {
-                    if s == RUSTDESK_CLIPBOARD_OWNER_FORMAT && side.is_owner(d) {
+                    if s == RUSTDESK_CLIPBOARD_OWNER_FORMAT {
+                        #[cfg(all(windows, not(feature = "flutter")))]
+                        if side == ClipboardSide::Client && is_other_sciter_viewer(d, &SCITER_CLIPBOARD_ID) {
+                            continue;
+                        }
                         return Ok(vec![]);
                     }
                 }
@@ -605,6 +640,32 @@ pub fn get_current_clipboard_msg(
 pub enum ClipboardSide {
     Host,
     Client,
+}
+
+#[cfg(all(windows, not(feature = "flutter")))]
+fn is_other_sciter_viewer(marker: &[u8], this_viewer: &[u8; 16]) -> bool {
+    marker.len() == 21 && marker[0] == 0b10 && &marker[1..5] == b"TBS1" && &marker[5..] != this_viewer
+}
+
+#[cfg(all(test, windows, not(feature = "flutter")))]
+mod sciter_clipboard_marker_tests {
+    use super::is_other_sciter_viewer;
+
+    #[test]
+    fn forwards_only_from_a_different_recognized_viewer() {
+        let current = [1; 16];
+        let mut marker = vec![2];
+        marker.extend_from_slice(b"TBS1");
+        marker.extend_from_slice(&[2; 16]);
+        assert!(is_other_sciter_viewer(&marker, &current));
+        assert!(!is_other_sciter_viewer(&marker, &[2; 16]));
+        assert!(!is_other_sciter_viewer(&[2], &current));
+        marker[0] = 1;
+        assert!(!is_other_sciter_viewer(&marker, &current));
+        marker[0] = 2;
+        marker[1] = 0;
+        assert!(!is_other_sciter_viewer(&marker, &current));
+    }
 }
 
 impl ClipboardSide {
