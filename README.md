@@ -1,3 +1,19 @@
+## RustDesk TopoBlazer fork
+
+This fork extends the Windows Sciter client for managing multiple remote computers. The changes live on the [adaptive-resolution branch](https://github.com/SomeJokerOne/rustdesk/tree/adaptive-resolution); this default branch contains the upstream README and does not itself include those changes.
+
+- **Copy and paste text between remote sessions:** Copy on one connected computer and paste into another without re-copying through the controlling PC. Text has been tested in both directions between two Windows remote computers. Image, rich-text, and file clipboard transfers have not been verified for this fix.
+- **Adaptive resolution and window placement:** Adjust remote display resolution and improve placement of session windows.
+- **Direct-IP groups:** Launch and manage groups of direct-IP connections and close sessions together.
+
+The clipboard change is implemented in the controlling Windows Sciter client; the remote computers used in testing did not need updated installs. Upstream RustDesk has a separate clipboard-sharing implementation for its Flutter client.
+
+### Get involved
+
+Explore the [source branch](https://github.com/SomeJokerOne/rustdesk/tree/adaptive-resolution), report reproducible problems or suggest improvements in [Issues](https://github.com/SomeJokerOne/rustdesk/issues), and share ideas in [Discussions](https://github.com/SomeJokerOne/rustdesk/discussions). Contributions and pull requests targeting the adaptive-resolution branch are welcome. The upstream binary download links below do not contain this fork's enhancements.
+
+---
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •
